@@ -1,15 +1,18 @@
-use std::io::Read;
+use std::fs::File;
+use std::io::{BufReader, Read};
 use std::path::Path;
 
-use image::{Rgba32FImage, RgbaImage};
+use image::{ImageFormat, ImageReader, Rgba32FImage, RgbaImage};
 
 use crate::blend::{self, BlendError};
 use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
+use crate::{photoshop, svg, wic};
 
 const EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr",
+    "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr", "svg", "psd", "heic",
+    "heif", "avif",
 ];
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "stl", "3mf"];
 
@@ -42,6 +45,14 @@ pub enum DecodeError {
     Blend(#[from] BlendError),
     #[error(transparent)]
     Cgbi(#[from] CgbiError),
+    #[error("svg error: {0}")]
+    Svg(String),
+    #[error("psd error: {0}")]
+    Psd(String),
+    #[error("wic error: {0}")]
+    Wic(String),
+    #[error("Codec manquant : installez « {0} » depuis le Microsoft Store")]
+    MissingCodec(&'static str),
     #[error("no embedded preview")]
     NoPreview,
 }
@@ -89,10 +100,13 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
         Some(MediaKind::Blend) => Ok(blend_thumbnail(path)?.dimensions()),
         _ => {
             let head = read_head(path)?;
-            if cgbi::is_cgbi(&head) {
-                return Ok(cgbi::dimensions(&head)?);
+            match source(path, &head) {
+                Source::Psd => photoshop::dimensions(&head),
+                Source::Wic(codec) => wic::dimensions(path, codec),
+                Source::Svg => svg::dimensions(path),
+                Source::Raster if cgbi::is_cgbi(&head) => Ok(cgbi::dimensions(&head)?),
+                Source::Raster => Ok(sniffed_reader(path)?.into_dimensions()?),
             }
-            Ok(image::image_dimensions(path)?)
         }
     }
 }
@@ -102,22 +116,57 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
     match kind(path) {
         None => Err(DecodeError::Unsupported),
         Some(MediaKind::Model) => {
-            let scene = model::load(path)?;
+            let scene = match model::load(path) {
+                Ok(scene) => scene,
+                Err(e) => return model::embedded_preview(path).map(still).ok_or(e.into()),
+            };
             let gpu = Offscreen::shared().map_err(DecodeError::Gpu)?;
             let image = gpu.render(&scene, MODEL_RENDER_SIZE).map_err(DecodeError::Gpu)?;
             Ok(Decoded { image, triangles: Some(scene.triangle_count()) })
         }
         Some(MediaKind::Blend) => Ok(still(blend_thumbnail(path)?)),
-        Some(MediaKind::Image) => match extension(path).as_deref() {
-            Some("exr" | "hdr") => Ok(still(tonemap(&image::open(path)?.to_rgba32f()))),
-            _ => {
-                if cgbi::is_cgbi(&read_head(path)?) {
-                    return Ok(still(cgbi::decode(&std::fs::read(path)?)?));
+        Some(MediaKind::Image) => {
+            let head = read_head(path)?;
+            Ok(still(match source(path, &head) {
+                Source::Psd => photoshop::decode(path)?,
+                Source::Wic(codec) => wic::decode(path, codec)?,
+                Source::Svg => svg::decode(path)?,
+                Source::Raster if cgbi::is_cgbi(&head) => cgbi::decode(&std::fs::read(path)?)?,
+                Source::Raster => {
+                    let reader = sniffed_reader(path)?;
+                    let hdr = matches!(reader.format(), Some(ImageFormat::OpenExr | ImageFormat::Hdr));
+                    let image = reader.decode()?;
+                    if hdr { tonemap(&image.to_rgba32f()) } else { image.to_rgba8() }
                 }
-                Ok(still(image::open(path)?.to_rgba8()))
-            }
-        },
+            }))
+        }
     }
+}
+
+/// How an image file is decoded. Chosen from the content: the extension only
+/// says the file is an image, and exports often carry a wrong one.
+enum Source {
+    Psd,
+    Wic(wic::Codec),
+    Svg,
+    Raster,
+}
+
+fn source(path: &Path, head: &[u8]) -> Source {
+    if head.starts_with(b"8BPS") {
+        Source::Psd
+    } else if let Some(codec) = wic::Codec::sniff(head) {
+        Source::Wic(codec)
+    } else if extension(path).as_deref() == Some("svg") {
+        Source::Svg
+    } else {
+        Source::Raster
+    }
+}
+
+/// Keeps the extension's format only when the content matches no known signature.
+fn sniffed_reader(path: &Path) -> Result<ImageReader<BufReader<File>>, DecodeError> {
+    Ok(ImageReader::open(path)?.with_guessed_format()?)
 }
 
 fn read_head(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -163,11 +212,12 @@ mod tests {
     fn supported_extensions() {
         for ok in [
             "a.png", "a.JPG", "a.jpeg", "a.webp", "a.bmp", "a.gif", "a.tif", "a.tiff", "a.exr",
-            "a.hdr", "a.glb", "a.GLTF", "a.obj", "a.stl", "a.3mf", "a.blend",
+            "a.hdr", "a.glb", "a.GLTF", "a.obj", "a.stl", "a.3mf", "a.blend", "a.svg", "a.PSD",
+            "a.heic", "a.heif", "a.avif",
         ] {
             assert!(is_supported(Path::new(ok)), "{ok}");
         }
-        for no in ["a.txt", "a.psd", "noext", "a.blend1"] {
+        for no in ["a.txt", "a.psb", "noext", "a.blend1"] {
             assert!(!is_supported(Path::new(no)), "{no}");
         }
     }
@@ -258,5 +308,113 @@ mod tests {
         let path = dir.path().join("a.png");
         RgbaImage::new(640, 480).save(&path).unwrap();
         assert_eq!(dimensions(&path).unwrap(), (640, 480));
+    }
+
+    fn image_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/img").join(name)
+    }
+
+    fn is_close(px: &Rgba<u8>, expected: [u8; 3], tolerance: i32) -> bool {
+        (0..3).all(|i| (px.0[i] as i32 - expected[i] as i32).abs() <= tolerance)
+    }
+
+    const RED: [u8; 3] = [255, 0, 0];
+    const BLUE: [u8; 3] = [0, 0, 255];
+
+    #[test]
+    fn content_wins_over_a_lying_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.png");
+        let src = RgbaImage::from_fn(5, 4, |x, y| Rgba([x as u8 * 40, y as u8 * 60, 9, 255]));
+        src.save_with_format(&path, image::ImageFormat::WebP).unwrap();
+        assert_eq!(&std::fs::read(&path).unwrap()[8..12], b"WEBP");
+        assert_eq!(dimensions(&path).unwrap(), (5, 4));
+        assert_eq!(decode(&path).unwrap().image, src);
+    }
+
+    #[test]
+    fn decode_svg_rasterizes_at_a_sharp_size() {
+        let path = image_fixture("tiny.svg");
+        assert_eq!(dimensions(&path).unwrap(), (1024, 512));
+        let image = decode(&path).unwrap().image;
+        assert_eq!(image.dimensions(), (1024, 512));
+        assert!(is_close(image.get_pixel(10, 10), RED, 0));
+        assert!(is_close(image.get_pixel(1000, 500), BLUE, 0));
+    }
+
+    #[test]
+    fn invalid_svg_is_err() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.svg");
+        std::fs::write(&path, b"<html>not an svg</html>").unwrap();
+        assert!(matches!(decode(&path), Err(DecodeError::Svg(_))));
+        assert!(matches!(dimensions(&path), Err(DecodeError::Svg(_))));
+    }
+
+    #[test]
+    fn decode_psd_composite() {
+        let path = image_fixture("tiny.psd");
+        assert_eq!(dimensions(&path).unwrap(), (4, 2));
+        let image = decode(&path).unwrap().image;
+        assert_eq!(image.dimensions(), (4, 2));
+        assert!(is_close(image.get_pixel(0, 0), RED, 0));
+        assert!(is_close(image.get_pixel(3, 1), BLUE, 0));
+    }
+
+    #[test]
+    fn truncated_psd_never_panics() {
+        let bytes = std::fs::read(image_fixture("tiny.psd")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.psd");
+        for cut in (0..bytes.len()).step_by(7) {
+            std::fs::write(&path, &bytes[..cut]).unwrap();
+            // Past the headers the crate tolerates a short pixel section; only a panic would be a bug.
+            let decoded = decode(&path);
+            assert!(cut >= 140 || decoded.is_err(), "cut at {cut}");
+        }
+    }
+
+    #[test]
+    fn decode_avif_when_the_codec_is_installed() {
+        let path = image_fixture("tiny.avif");
+        match decode(&path) {
+            Err(DecodeError::MissingCodec(name)) => {
+                eprintln!("skipped: no AVIF codec on this machine ({name})");
+                assert!(matches!(dimensions(&path), Err(DecodeError::MissingCodec(_))));
+            }
+            Err(e) => panic!("{e}"),
+            Ok(d) => {
+                assert_eq!(dimensions(&path).unwrap(), (16, 16));
+                assert_eq!(d.image.dimensions(), (16, 16));
+                assert!(is_close(d.image.get_pixel(2, 8), RED, 40));
+                assert!(is_close(d.image.get_pixel(13, 8), BLUE, 40));
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_heif_is_err_and_names_the_codec_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.heic");
+        std::fs::write(&path, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic garbage").unwrap();
+        match decode(&path) {
+            Err(DecodeError::MissingCodec(name)) => assert!(name.contains("HEIF")),
+            Err(DecodeError::Wic(_)) => {}
+            other => panic!("unexpected: {:?}", other.map(|d| d.image.dimensions())),
+        }
+    }
+
+    #[test]
+    fn broken_3mf_falls_back_to_its_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.3mf");
+        let mut png = Vec::new();
+        RgbaImage::from_pixel(3, 2, Rgba([1, 2, 3, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        crate::model::write_zip(&path, &[("Metadata/plate_1.png", png)]);
+        assert_eq!(decode(&path).unwrap().image.dimensions(), (3, 2));
+        crate::model::write_zip(&path, &[("a.txt", Vec::new())]);
+        assert!(matches!(decode(&path), Err(DecodeError::Model(_))));
     }
 }

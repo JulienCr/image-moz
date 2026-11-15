@@ -71,7 +71,10 @@ enum Loaded {
 
 fn load_payload(path: &Path) -> Result<Payload, String> {
     match formats::kind(path) {
-        Some(MediaKind::Model) => model::load(path).map(|scene| Payload::Model(Arc::new(scene))).map_err(|e| e.to_string()),
+        Some(MediaKind::Model) => match model::load(path) {
+            Ok(scene) => Ok(Payload::Model(Arc::new(scene))),
+            Err(e) => model::embedded_preview(path).map(Payload::Image).ok_or_else(|| e.to_string()),
+        },
         _ => formats::decode(path).map(|d| Payload::Image(d.image)).map_err(|e| e.to_string()),
     }
 }

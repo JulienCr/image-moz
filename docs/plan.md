@@ -16,7 +16,7 @@
 - Code, identifiers, comments, commit messages in English. **UI strings in French** (« Ouvrir », « Récursif », « Afficher dans l'Explorateur », …).
 - Comments: ≤ 3 lines per comment, ≤ 10 per docstring; only a "why" the code can't show.
 - Read-only app: no delete, rename or move of user files, ever.
-- Supported formats: PNG, JPEG, WebP, BMP, GIF (first frame), TIFF, EXR, HDR. Extension match is case-insensitive.
+- Supported formats: PNG, JPEG, WebP, BMP, GIF (first frame), TIFF, EXR, HDR, SVG, PSD, HEIC/HEIF, AVIF (WIC). Extension match is case-insensitive.
 - EXR/HDR: fixed ACES tone-mapping (Narkowicz fit `x(2.51x+0.03)/(x(2.43x+0.59)+0.14)`), exposure 0 (multiplier 1.0), then linear→sRGB encode. No UI setting.
 - Thumbnails: 512 px on the long side, decoded off the UI thread.
 - Thumbnail cache: `%LOCALAPPDATA%\image-moz\thumbs`, key = absolute path + mtime + file size, ceiling 1 GiB (1 073 741 824 bytes), LRU purge at startup.
@@ -77,7 +77,7 @@ src/ui/preview_view.rs full-frame preview drawing + input
 - `Cargo.toml` declares **all** dependencies of the Tech Stack now, so no later task edits it (exception: a task that truly needs a new feature flag says so in its report).
 
 - [ ] **Step 1: Write failing tests in `src/formats.rs`** (`#[cfg(test)]`, images generated into `tempfile::tempdir()`):
-  - `supported_extensions`: `a.png a.JPG a.jpeg a.webp a.bmp a.gif a.tif a.tiff a.exr a.hdr` → true; `a.txt a.psd noext` → false.
+  - `supported_extensions`: `a.png a.JPG a.jpeg a.webp a.bmp a.gif a.tif a.tiff a.exr a.hdr` → true; `a.txt a.psb noext` → false.
   - `decode_png_roundtrip`: write 3×2 RGBA png, `decode` returns 3×2 with same pixels.
   - `decode_truncated_png_is_err`: first half of a valid png's bytes → `Err`.
   - `decode_zero_byte_is_err`.
