@@ -15,6 +15,9 @@ use std::path::Path;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
+/// Ceiling on instantiated vertices (and 3MF component visits), so a fan-out cannot exhaust memory.
+const MAX_INSTANCE_COST: usize = 20_000_000;
+
 pub const DEFAULT_COLOR: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
 
 #[repr(C)]

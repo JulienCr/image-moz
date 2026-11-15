@@ -12,11 +12,11 @@ use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use zip::ZipArchive;
 
-use super::{DEFAULT_COLOR, Material, ModelError, Primitive, Scene, UpAxis, Vertex};
+use super::{
+    DEFAULT_COLOR, MAX_INSTANCE_COST, Material, ModelError, Primitive, Scene, UpAxis, Vertex,
+};
 
 const MAX_COMPONENT_DEPTH: usize = 16;
-/// Ceiling on component visits plus instantiated mesh vertices, so a fan-out cannot exhaust memory.
-const MAX_INSTANCE_COST: usize = 20_000_000;
 const MAX_PARTS: usize = 1024;
 /// Cap on the inflated size of one zip entry, against zip bombs.
 const MAX_ENTRY_BYTES: u64 = 1 << 30;
