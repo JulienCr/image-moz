@@ -163,8 +163,8 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 ## 11. Configuration persistée
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
-onglet actif, position et taille des fenêtres), layout, taille, règle Bento, et
-par dossier : épingles, sections repliées, toggle récursif et tri.
+onglet actif, position et taille des fenêtres), layout, taille, règle Bento,
+réglages de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
 onglet de la session si aucune session n'est enregistrée.
@@ -322,6 +322,41 @@ réécriture du modèle : limite assumée.
 ### Livraison
 
 Une seule branche pour l'ensemble.
+
+## 16. Onglet Scratchpads
+
+Onglet intégré qui liste les dossiers scratchpad de Claude Code de la machine,
+reliés à leur session.
+
+- **Ouverture** : bouton de la barre d'outils ou `Ctrl+Maj+S`. Un seul onglet de
+  ce type : s'il existe déjà (dans n'importe quelle fenêtre), il est activé.
+  Il n'est pas enregistré dans la session.
+- **Sources** : Windows (`%TEMP%\claude`) et WSL (distributions en cours
+  d'exécution, via `\\wsl.localhost\<distro>\tmp\claude-*`). Sans WSL, seule la
+  partie Windows est listée, sans message. Les deux dispositions de dossier sont
+  lues : `s\<12 chiffres>\scratchpad` et `<hash ou slug>\<uuid de session>\scratchpad`.
+- **Lien avec la session** : `~/.claude/projects/<projet>/<uuid>.jsonl`. Pour
+  l'ancienne disposition, le dossier porte l'id de session. Pour la nouvelle,
+  l'id à 12 chiffres est cherché dans le début des fichiers jsonl (plus récents
+  d'abord). Le nom affiché est le titre manuel, sinon le titre automatique,
+  sinon le nom du projet (dernier segment du `cwd`) ; sans session, l'id du
+  dossier.
+- **Lignes** : triées par date de modification décroissante, avec la pastille
+  d'origine (Windows ou WSL). Clic : ouvre le dossier `scratchpad` dans un onglet
+  normal, en mode récursif, ou active l'onglet déjà ouvert. Clic droit :
+  « Copier le chemin », « Ouvrir dans l'Explorateur ».
+- **Barre d'en-tête** : « Rafraîchir » (aussi `F5`) et menu « Avancé » : afficher
+  les scratchpads vides, afficher les dossiers sans session identifiée, source
+  (Windows et WSL, Windows seulement, WSL seulement). Ces trois réglages sont
+  mémorisés dans la config (`scratchpads`). Par défaut, les dossiers vides et
+  sans session sont masqués.
+- **Lecture** : à l'ouverture de l'onglet, au retour du focus sur la fenêtre et
+  sur « Rafraîchir ». Pas de surveillance continue. Tout se fait hors du fil de
+  l'interface (« Chargement… » le temps de la première lecture).
+- **Cache** : `scratchpad-index.json`, à côté de `config.json`. Par fichier jsonl,
+  il retient les ids de scratchpad trouvés, les titres et le `cwd`, et n'est
+  invalidé que si la date de modification ou la taille du fichier change. Seuls
+  les jsonl qui portent un scratchpad affiché sont lus en entier (ligne à ligne).
 
 ## Annexe — briques envisagées (à valider à l'implémentation)
 
