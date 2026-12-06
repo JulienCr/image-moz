@@ -10,6 +10,7 @@ pub mod library;
 pub mod model;
 pub mod platform;
 pub mod preview;
+pub mod scratchpads;
 pub mod selection;
 pub mod tab;
 pub mod thumbs;
