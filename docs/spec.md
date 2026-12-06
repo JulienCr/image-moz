@@ -164,7 +164,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
 onglet actif, position et taille des fenêtres), layout, taille, règle Bento,
-réglages de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
+réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
 onglet de la session si aucune session n'est enregistrée.
@@ -235,6 +235,11 @@ Décisions issues d'un grilling (2026-11-07).
   active**, qui passe au premier plan.
 
 ### Session
+
+L'onglet Scratchpads (§16) est restauré comme les autres. Un onglet ouvert depuis
+un scratchpad n'est rouvert que si son dossier existe encore ; pour un dossier WSL,
+seulement si la distribution tourne déjà (aucune distribution n'est démarrée, rien
+ne bloque le lancement). Sinon il est ignoré sans message.
 
 - Au lancement sans argument, toutes les fenêtres et tous les onglets de la
   dernière session sont restaurés, avec l'onglet actif, la position et la
@@ -330,7 +335,8 @@ reliés à leur session.
 
 - **Ouverture** : bouton de la barre d'outils ou `Ctrl+Maj+S`. Un seul onglet de
   ce type : s'il existe déjà (dans n'importe quelle fenêtre), il est activé.
-  Il n'est pas enregistré dans la session.
+  Il est enregistré dans la session et rouvert au lancement, avec une marque
+  Claude dans l'onglet ; sa liste se relit alors à son premier affichage.
 - **Sources** : Windows (`%TEMP%\claude`) et WSL (distributions en cours
   d'exécution, via `\\wsl.localhost\<distro>\tmp\claude-*`). Sans WSL, seule la
   partie Windows est listée, sans message. Les deux dispositions de dossier sont
@@ -343,7 +349,11 @@ reliés à leur session.
   dossier.
 - **Lignes** : triées par date de modification décroissante, avec la pastille
   d'origine (Windows ou WSL). Clic : ouvre le dossier `scratchpad` dans un onglet
-  normal, en mode récursif, ou active l'onglet déjà ouvert. Clic droit :
+  normal, en mode récursif, ou active l'onglet déjà ouvert. Cet onglet porte le
+  nom de la session (même résolution que la liste) et la marque Claude ; le
+  chemin complet reste affiché au survol. Le nom est mémorisé dans la config
+  (`scratchpad_tabs`), donc juste dès la restauration, puis mis à jour à chaque
+  lecture de la liste. Clic droit :
   « Copier le chemin », « Ouvrir dans l'Explorateur ».
 - **Barre d'en-tête** : « Rafraîchir » (aussi `F5`) et menu « Avancé » : afficher
   les scratchpads vides, afficher les dossiers sans session identifiée, source
