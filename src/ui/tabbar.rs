@@ -109,7 +109,7 @@ pub fn show(ui: &mut Ui, tabs: &[Tab], active: usize, drag: DragView) -> TabBarE
 
                 let body = ui
                     .interact(rect, Id::new(("tab", tab.id)), Sense::click_and_drag())
-                    .on_hover_text(tab.root.display().to_string());
+                    .on_hover_text(tab.tooltip());
                 let pointer_over = ui.rect_contains_pointer(rect);
                 let close_rect =
                     Rect::from_center_size(pos2(rect.right() - 8.0 - CLOSE / 2.0, rect.center().y), Vec2::splat(CLOSE));
