@@ -28,7 +28,7 @@ pub struct HeaderEvents {
 }
 
 pub enum RowEvent {
-    Open(PathBuf),
+    Open { path: PathBuf, name: String },
     CopyPath(PathBuf),
     Reveal(PathBuf),
 }
@@ -153,7 +153,7 @@ pub fn list(ui: &mut Ui, rows: &[&Scratchpad], scanner: &Scanner) -> Option<RowE
 
             let response = response.on_hover_text(row.path.display().to_string());
             if response.clicked() {
-                event = Some(RowEvent::Open(row.path.clone()));
+                event = Some(RowEvent::Open { path: row.path.clone(), name: row.name() });
             }
             response.context_menu(|ui| {
                 if ui.button("Copier le chemin").clicked() {

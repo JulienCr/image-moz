@@ -147,6 +147,31 @@ fn running_distros() -> Vec<String> {
         .collect()
 }
 
+/// Distribution named by a `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` path.
+fn wsl_distro(path: &Path) -> Option<String> {
+    let text = path.to_string_lossy();
+    let rest = text.strip_prefix(r"\\")?;
+    let (host, rest) = rest.split_once('\\')?;
+    if !host.eq_ignore_ascii_case("wsl.localhost") && !host.eq_ignore_ascii_case("wsl$") {
+        return None;
+    }
+    rest.split('\\').next().filter(|d| !d.is_empty()).map(str::to_owned)
+}
+
+/// Whether a scratchpad tab's folder can be reopened at launch.
+/// A WSL folder is only probed while its distribution runs, so a stopped one is never started.
+pub fn restorable(path: &Path, running: impl FnOnce() -> Vec<String>) -> bool {
+    match wsl_distro(path) {
+        Some(distro) => running().iter().any(|r| r.eq_ignore_ascii_case(&distro)) && path.is_dir(),
+        None => path.is_dir(),
+    }
+}
+
+/// [`restorable`] against the distributions that run now.
+pub fn restorable_now(path: &Path) -> bool {
+    restorable(path, running_distros)
+}
+
 fn wsl_source(distro: &str) -> Option<Source> {
     let root = PathBuf::from(format!(r"\\wsl.localhost\{distro}"));
     let temp_dirs: Vec<PathBuf> =
@@ -522,6 +547,8 @@ pub struct Scanner {
     queued: Option<ScanRequest>,
     pub rows: Vec<Scratchpad>,
     pub loaded: bool,
+    /// Set when `rows` was replaced; the app clears it after refreshing tab names.
+    pub fresh: bool,
 }
 
 impl Scanner {
@@ -556,6 +583,7 @@ impl Scanner {
         if let Some(rows) = rows {
             self.rows = rows;
             self.loaded = true;
+            self.fresh = true;
         }
         if let Some(next) = self.queued.take() {
             self.request(next);
@@ -696,6 +724,20 @@ mod tests {
         text += "{\"type\":\"custom-title\",\"customTitle\":\"Renomme\",\"sessionId\":\"x\"}\n";
         fs::write(fx.path(&session_file), text).unwrap();
         assert_eq!(row(&fx.scan(), UUID_OLD).name(), "Renomme");
+    }
+
+    #[test]
+    fn only_folders_that_exist_and_whose_distro_runs_are_restorable() {
+        let fx = Fixture::new();
+        fx.write("here/a.txt", "a");
+        let no_wsl = || panic!("a local folder must not look at WSL");
+        assert!(restorable(&fx.path("here"), no_wsl));
+        assert!(!restorable(&fx.path("gone"), no_wsl));
+        let stopped = Path::new(r"\\wsl.localhost\Ubuntu\tmp\claude-1000\s\1\scratchpad");
+        assert!(!restorable(stopped, || vec!["Debian".to_owned()]));
+        assert!(!restorable(stopped, Vec::new));
+        assert_eq!(wsl_distro(Path::new(r"\\WSL$\Ubuntu\tmp")).as_deref(), Some("Ubuntu"));
+        assert_eq!(wsl_distro(Path::new(r"D:\dev")), None);
     }
 
     #[test]

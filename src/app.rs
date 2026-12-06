@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 use image::RgbaImage;
 
-use crate::config::{Config, FolderSettings, MAX_SIZE, MIN_SIZE, WindowBounds};
+use crate::config::{Config, FolderSettings, folder_key, MAX_SIZE, MIN_SIZE, WindowBounds};
 use crate::formats::{self, DecodeError};
 use crate::geometry::{self, BarGeometry, Fitted, PxRect};
 use crate::instance::Primary;
@@ -199,7 +199,7 @@ fn window_builder(title: String, fitted: Option<Fitted>, scale: f32, icon: Optio
 
 impl Startup {
     pub fn from_config(config: Config) -> Self {
-        let (plans, active_window) = session_plan(&config.session, Path::is_dir);
+        let (plans, active_window) = session_plan(&config.session, |p| can_restore(&config, p));
         let (monitors, scale) = (platform::monitor_work_areas(), platform::system_scale());
         let root_fit = plans.first().and_then(|p| p.bounds).map(|b| geometry::fit_to_monitors(b, &monitors, scale));
         let root_placement = root_fit.and_then(|f| {
@@ -215,6 +215,15 @@ impl Startup {
         let fitted = stored.map(|b| geometry::fit_to_monitors(b, &self.monitors, self.scale));
         window_builder(APP_NAME.to_string(), fitted, self.scale, self.icon.clone())
     }
+}
+
+/// Ordinary folders come back when they exist; the Scratchpads tab always does, and folders
+/// opened from it also need their (possibly WSL) location to be reachable without waking it.
+fn can_restore(config: &Config, path: &Path) -> bool {
+    if path == Path::new(SCRATCHPADS_ROOT) {
+        return true;
+    }
+    if config.scratchpad_tabs.contains_key(&folder_key(path)) { scratchpads::restorable_now(path) } else { path.is_dir() }
 }
 
 fn viewport_id(window: WindowId) -> ViewportId {
@@ -237,10 +246,12 @@ fn window_title(root: Option<&Path>) -> String {
     }
 }
 
-/// What names the window: the active folder, or the built-in tab's own name.
-fn title_root(state: &WindowState) -> Option<&Path> {
-    let tab = state.active_tab()?;
-    Some(if tab.scratchpads.is_some() { Path::new("Scratchpads") } else { tab.root.as_path() })
+/// What names the window: the active folder, or the label of a scratchpad tab.
+fn window_title_of(state: &WindowState) -> String {
+    match state.active_tab() {
+        Some(tab) if tab.scratchpads.is_some() || tab.scratchpad_name.is_some() => format!("{} — {APP_NAME}", tab.label()),
+        tab => window_title(tab.map(|t| t.root.as_path())),
+    }
 }
 
 impl ImageMozApp {
@@ -259,7 +270,12 @@ impl ImageMozApp {
         for (i, plan) in plans.iter().enumerate() {
             let mut state = WindowState::default();
             for folder in &plan.folders {
-                state.open_folder(ctx, &config, folder.clone());
+                if folder == Path::new(SCRATCHPADS_ROOT) {
+                    state.open_scratchpads();
+                    continue;
+                }
+                let index = state.open_folder(ctx, &config, folder.clone());
+                state.tabs[index].scratchpad_name = config.scratchpad_tabs.get(&folder_key(folder)).cloned();
             }
             state.activate(plan.active);
             let id = if i == 0 {
@@ -356,6 +372,12 @@ impl ImageMozApp {
             self.config.session = session;
             self.touch_config();
         }
+        let names: BTreeMap<String, String> =
+            self.windows.iter().flat_map(|w| w.state.scratchpad_tab_names()).collect();
+        if self.config.scratchpad_tabs != names {
+            self.config.scratchpad_tabs = names;
+            self.touch_config();
+        }
     }
 
     /// Opens the folder in a new tab of `dest`, or shows the one that already has it in any window.
@@ -416,14 +438,38 @@ impl ImageMozApp {
     }
 
     /// Opens a scratchpad folder in a recursive folder tab, or shows the tab that already has it.
-    fn open_scratchpad_folder(&mut self, ctx: &Context, folder: PathBuf) {
+    fn open_scratchpad_folder(&mut self, ctx: &Context, folder: PathBuf, name: String) {
         if self.windows.find_folder(&folder).is_none() {
             let settings = FolderSettings { recursive: true, ..self.config.folder_settings(&folder) };
             if self.config.set_folder_settings(&folder, settings) {
                 self.touch_config();
             }
         }
-        self.open_target(ctx, OpenTarget { folder, select: None }, self.cur);
+        let window = self.open_target(ctx, OpenTarget { folder: folder.clone(), select: None }, self.cur);
+        let state = self.windows.state_mut(window);
+        if let Some(index) = state.find(&folder) {
+            state.tabs[index].scratchpad_name = Some(name);
+        }
+    }
+
+    /// Retitles the tabs opened from a scratchpad after a scan, so renamed sessions follow.
+    fn refresh_scratchpad_names(&mut self) {
+        let mut names: HashMap<String, String> = HashMap::new();
+        for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            if let Some(scanner) = tab.scratchpads.as_mut()
+                && std::mem::take(&mut scanner.fresh)
+            {
+                names.extend(scanner.rows.iter().map(|r| (folder_key(&r.path), r.name())));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            if let Some(name) = names.get(&folder_key(&tab.root)).filter(|_| tab.scratchpad_name.is_some()) {
+                tab.scratchpad_name = Some(name.clone());
+            }
+        }
     }
 
     fn close_tab(&mut self, ctx: &Context, index: usize) {
@@ -483,6 +529,7 @@ impl ImageMozApp {
             .map(|t| (&mut t.library, &mut t.gallery))
             .collect();
         self.thumbs.poll(ctx, &mut owners);
+        self.refresh_scratchpad_names();
     }
 
     /// Reads what the viewport reports about its window. Returns where the drawing area sits on screen,
@@ -996,7 +1043,7 @@ impl ImageMozApp {
         let event = scratchpads_ui::list(ui, &rows, scanner);
         let ctx = ui.ctx().clone();
         match event {
-            Some(scratchpads_ui::RowEvent::Open(folder)) => self.open_scratchpad_folder(&ctx, folder),
+            Some(scratchpads_ui::RowEvent::Open { path, name }) => self.open_scratchpad_folder(&ctx, path, name),
             Some(scratchpads_ui::RowEvent::CopyPath(path)) => {
                 let message = match platform::copy_text(&path.display().to_string()) {
                     Ok(()) => "Chemin copié".to_string(),
@@ -1120,7 +1167,7 @@ fn message(ui: &mut egui::Ui, text: &str, with_open: bool) -> bool {
 
 impl ImageMozApp {
     fn sync_title(&mut self, ctx: &Context, id: WindowId) {
-        let title = window_title(title_root(self.windows.state(id)));
+        let title = window_title_of(self.windows.state(id));
         let Some(window) = self.windows.get_mut(id) else { return };
         // Other windows get their title through their viewport builder.
         if id == ROOT && window.title != title {
@@ -1292,6 +1339,10 @@ impl ImageMozApp {
         if pads_events.refresh || pads_events.sources_changed || (self.focus_regained.remove(&id) && on_scratchpads) {
             self.scan_scratchpads(&ctx, id);
         }
+        let unloaded = self.windows.state(id).active_tab().and_then(|t| t.scratchpads.as_ref()).is_some_and(|s| !s.loaded && !s.is_loading());
+        if unloaded {
+            self.scan_scratchpads(&ctx, id);
+        }
         if events.scratchpads {
             self.open_scratchpads_tab(&ctx);
         }
@@ -1353,7 +1404,7 @@ impl ImageMozApp {
 
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
         let Some(window) = self.windows.get(id) else { return };
-        let title = window_title(title_root(&window.state));
+        let title = window_title_of(&window.state);
         let builder = window_builder(title, window.initial, self.scale, self.icon.clone());
         ctx.show_viewport_immediate(viewport_id(id), builder, |ui, _class| self.show_window(ui, id));
     }

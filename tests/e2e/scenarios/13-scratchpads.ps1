@@ -1,4 +1,4 @@
-# Ctrl+Shift+S opens the Scratchpads tab once, it names the window, and it is not kept in the saved session.
+# Ctrl+Shift+S opens the Scratchpads tab once, it names the window, and it is stored in the saved session.
 # The scan reads a fake temp and Claude folder, Windows only, so the real machine's scratchpads stay out of it.
 param([string]$Fix, [string]$Name)
 $sb = New-AppEnv $Name
@@ -43,7 +43,7 @@ Save-Shot "$Name-open"
 
 Send-Chord @($CTRL, $SHIFT, $S)
 Assert-Equal (Get-TabNames (Win)) 'alpha,Scratchpads' 'a second shortcut press opened another tab'
-[void](Wait-SavedConfig $sb { param($c) @($c.session.windows[0].tabs).Count -eq 1 } 'the session without the Scratchpads tab')
+[void](Wait-SavedConfig $sb { param($c) @($c.session.windows[0].tabs).Count -eq 2 } 'the session holding the Scratchpads tab')
 
 Send-Chord @($CTRL, $W)
 Wait-TabNames (Win) 'alpha'

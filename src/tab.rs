@@ -115,6 +115,8 @@ pub struct Tab {
     pub visible: bool,
     /// Set on the built-in Scratchpads tab, which has no library, watcher or folder scan.
     pub scratchpads: Option<Scanner>,
+    /// Session name of a folder tab opened from a scratchpad; it replaces the folder name as the label.
+    pub scratchpad_name: Option<String>,
     /// Image to select once the scan lists it.
     pending_select: Option<PathBuf>,
     watcher: Option<FolderWatcher>,
@@ -161,6 +163,7 @@ impl Tab {
             unseen: 0,
             visible: false,
             scratchpads: None,
+            scratchpad_name: None,
             pending_select: None,
             watcher: None,
             change_tx,
@@ -198,6 +201,9 @@ impl Tab {
     pub fn label(&self) -> String {
         if self.scratchpads.is_some() {
             return "Scratchpads".to_owned();
+        }
+        if let Some(name) = &self.scratchpad_name {
+            return name.clone();
         }
         match self.root.file_name() {
             Some(name) => name.to_string_lossy().into_owned(),
@@ -582,13 +588,14 @@ impl WindowState {
         }
     }
 
-    /// Folder tabs only: the Scratchpads tab is not restored, so the active index skips it.
+    /// The Scratchpads tab is stored under its stand-in root.
     pub fn session(&self) -> WindowSession {
-        let folders = |range: std::ops::Range<usize>| self.tabs[range].iter().filter(|t| t.scratchpads.is_none()).count();
-        let tabs: Vec<PathBuf> = self.tabs.iter().filter(|t| t.scratchpads.is_none()).map(|t| t.root.clone()).collect();
-        let before = folders(0..self.active.min(self.tabs.len()));
-        let active = before.min(tabs.len().saturating_sub(1));
-        WindowSession { tabs, active, bounds: None }
+        WindowSession { tabs: self.tabs.iter().map(|t| t.root.clone()).collect(), active: self.active, bounds: None }
+    }
+
+    /// Folder key to name of the tabs opened from a scratchpad.
+    pub fn scratchpad_tab_names(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.tabs.iter().filter_map(|t| Some((config::folder_key(&t.root), t.scratchpad_name.clone()?)))
     }
 }
 
@@ -666,17 +673,28 @@ mod tests {
     }
 
     #[test]
-    fn the_scratchpads_tab_is_unique_and_left_out_of_the_session() {
+    fn the_scratchpads_tab_is_unique_and_stored_in_the_session() {
         let (_root, d) = dirs(2);
         let mut window = window_of(&d);
         let first = window.open_scratchpads();
         assert_eq!(window.open_scratchpads(), first);
         assert_eq!((window.tabs.len(), window.active), (3, 2));
-        assert_eq!(window.session().tabs, d);
-        window.activate(1);
-        assert_eq!(window.session().active, 1);
-        window.activate(2);
-        assert_eq!(window.session().active, 1);
+        let stored = window.session();
+        assert_eq!(stored.tabs, [d[0].clone(), d[1].clone(), PathBuf::from(SCRATCHPADS_ROOT)]);
+        assert_eq!(stored.active, 2);
+        let (tabs, active) = restore_plan(&stored, |p| p.to_string_lossy() == SCRATCHPADS_ROOT || p.is_dir());
+        assert_eq!((tabs.len(), active), (3, 2));
+    }
+
+    #[test]
+    fn a_tab_opened_from_a_scratchpad_is_labelled_with_its_session_and_remembered() {
+        let (_root, d) = dirs(2);
+        let mut window = window_of(&d);
+        window.tabs[1].scratchpad_name = Some("Demo session".to_owned());
+        assert_eq!(window.tabs[1].label(), "Demo session");
+        assert_eq!(window.tabs[0].label(), "Dir0");
+        let names: Vec<_> = window.scratchpad_tab_names().collect();
+        assert_eq!(names, [(config::folder_key(&d[1]), "Demo session".to_owned())]);
     }
 
     #[test]

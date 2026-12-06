@@ -1,5 +1,5 @@
 use eframe::egui::{
-    Align2, Color32, Context, CornerRadius, FontFamily, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect,
+    self, Align2, Color32, Context, CornerRadius, FontFamily, FontId, Id, LayerId, Order, PointerButton, Pos2, Rect,
     ScrollArea, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2, epaint::Shape, pos2, scroll_area::ScrollBarVisibility,
     text::LayoutJob, vec2,
 };
@@ -15,6 +15,9 @@ const PAD: f32 = 12.0;
 const CLOSE: f32 = 20.0;
 const NEW_TAB: f32 = 28.0;
 const PILL_TEXT: Color32 = Color32::from_rgb(20, 20, 22);
+const CLAUDE_ORANGE: Color32 = Color32::from_rgb(217, 119, 87);
+/// Room taken by the Claude mark before the label.
+const MARK_SLOT: f32 = 20.0;
 
 #[derive(Default)]
 pub struct TabBarEvents {
@@ -43,6 +46,22 @@ pub enum GhostKind {
     NewWindow,
     /// Window number, counted from 1.
     OtherWindow(usize),
+}
+
+/// Tabs that belong to the scratchpad feature carry the Claude mark.
+fn has_mark(tab: &Tab) -> bool {
+    tab.scratchpads.is_some() || tab.scratchpad_name.is_some()
+}
+
+/// A small radial burst, like the Claude logo, centred on `center`.
+fn paint_mark(painter: &egui::Painter, center: Pos2, radius: f32) {
+    const RAYS: usize = 8;
+    for i in 0..RAYS {
+        let angle = i as f32 / RAYS as f32 * std::f32::consts::TAU;
+        let dir = vec2(angle.cos(), angle.sin());
+        let (from, to) = if i % 2 == 0 { (radius * 0.25, radius) } else { (radius * 0.25, radius * 0.75) };
+        painter.line_segment([center + dir * from, center + dir * to], Stroke::new(1.8, CLAUDE_ORANGE));
+    }
 }
 
 pub fn title(tab: &Tab) -> String {
@@ -103,7 +122,8 @@ pub fn show(ui: &mut Ui, tabs: &[Tab], active: usize, drag: DragView) -> TabBarE
                     )
                 });
                 let pill_slot = pill.as_ref().map_or(0.0, |g| 8.0 + pill_width(g.size().x));
-                let width = PAD + galley.size().x + pill_slot + 8.0 + CLOSE + 8.0;
+                let mark_slot = if has_mark(tab) { MARK_SLOT } else { 0.0 };
+                let width = PAD + mark_slot + galley.size().x + pill_slot + 8.0 + CLOSE + 8.0;
                 let rect = Rect::from_min_size(pos2(x, band_top), vec2(width, TAB_HEIGHT));
                 x = rect.right() + GAP;
 
@@ -119,7 +139,10 @@ pub fn show(ui: &mut Ui, tabs: &[Tab], active: usize, drag: DragView) -> TabBarE
 
                 let radius = CornerRadius { nw: 6, ne: 6, sw: 0, se: 0 };
                 ui.painter().rect_filled(rect, radius, tab_fill(p, is_active, pointer_over));
-                let text_pos = pos2(rect.left() + PAD, rect.center().y - galley.size().y / 2.0);
+                if has_mark(tab) {
+                    paint_mark(ui.painter(), pos2(rect.left() + PAD + 6.0, rect.center().y), 6.5);
+                }
+                let text_pos = pos2(rect.left() + PAD + mark_slot, rect.center().y - galley.size().y / 2.0);
                 let label_right = text_pos.x + galley.size().x;
                 ui.painter().galley(text_pos, galley, label_color);
                 if let Some(g) = pill {
