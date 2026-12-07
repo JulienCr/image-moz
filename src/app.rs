@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -11,7 +11,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 use image::RgbaImage;
 
-use crate::config::{Config, FolderSettings, MAX_SIZE, MIN_SIZE, WindowBounds};
+use crate::config::{Config, FolderSettings, folder_key, MAX_SIZE, MIN_SIZE, WindowBounds};
 use crate::formats::{self, DecodeError};
 use crate::geometry::{self, BarGeometry, Fitted, PxRect};
 use crate::instance::Primary;
@@ -20,10 +20,12 @@ use crate::library::Filter;
 use crate::model::gpu::ModelRenderer;
 use crate::model::offscreen::build_renderer;
 use crate::platform;
-use crate::tab::{FolderIssue, OpenTarget, Tab, WindowState, absolute, wake};
+use crate::scratchpads::{self, CACHE_FILE, ScanRequest};
+use crate::tab::{FolderIssue, OpenTarget, SCRATCHPADS_ROOT, Tab, WindowState, absolute, wake};
 use crate::ui::gallery::{self, Thumbs};
 use crate::ui::empty;
 use crate::ui::preview_view;
+use crate::ui::scratchpads as scratchpads_ui;
 use crate::ui::status::{self, StatusInfo};
 use crate::ui::tabbar::{self, DragView};
 use crate::ui::theme::{self, ThemeChoice};
@@ -90,6 +92,7 @@ enum PreviewAction {
 #[derive(Debug, PartialEq, Eq)]
 enum TabShortcut {
     New,
+    Scratchpads,
     CloseActive,
     Cycle(isize),
 }
@@ -104,12 +107,14 @@ fn fresh_press(input: &egui::InputState, key: Key) -> bool {
 
 fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
     let cmd = Modifiers::COMMAND;
-    let (fresh_t, fresh_w) = (fresh_press(i, Key::T), fresh_press(i, Key::W));
+    let (fresh_t, fresh_w, fresh_s) = (fresh_press(i, Key::T), fresh_press(i, Key::W), fresh_press(i, Key::S));
     // consume_key ignores an extra Shift, so the Shift variant has to be tried first.
     if i.consume_key(cmd | Modifiers::SHIFT, Key::Tab) {
         Some(TabShortcut::Cycle(-1))
     } else if i.consume_key(cmd, Key::Tab) {
         Some(TabShortcut::Cycle(1))
+    } else if i.consume_key(cmd | Modifiers::SHIFT, Key::S) && fresh_s {
+        Some(TabShortcut::Scratchpads)
     } else if i.consume_key(cmd, Key::T) && fresh_t {
         Some(TabShortcut::New)
     } else if i.consume_key(cmd, Key::W) && fresh_w {
@@ -140,6 +145,9 @@ pub struct ImageMozApp {
     toast: Option<Toast>,
     /// Theme last sent to each window's native title bar.
     native_theme: HashMap<WindowId, ThemeChoice>,
+    /// Whether each window had the focus last frame, to spot a regained focus.
+    had_focus: HashMap<WindowId, bool>,
+    focus_regained: HashSet<WindowId>,
     pending_copy: Option<PendingCopy>,
     instance: Option<Primary>,
     published_target: isize,
@@ -191,7 +199,7 @@ fn window_builder(title: String, fitted: Option<Fitted>, scale: f32, icon: Optio
 
 impl Startup {
     pub fn from_config(config: Config) -> Self {
-        let (plans, active_window) = session_plan(&config.session, Path::is_dir);
+        let (plans, active_window) = session_plan(&config.session, |p| can_restore(&config, p));
         let (monitors, scale) = (platform::monitor_work_areas(), platform::system_scale());
         let root_fit = plans.first().and_then(|p| p.bounds).map(|b| geometry::fit_to_monitors(b, &monitors, scale));
         let root_placement = root_fit.and_then(|f| {
@@ -207,6 +215,15 @@ impl Startup {
         let fitted = stored.map(|b| geometry::fit_to_monitors(b, &self.monitors, self.scale));
         window_builder(APP_NAME.to_string(), fitted, self.scale, self.icon.clone())
     }
+}
+
+/// Ordinary folders come back when they exist; the Scratchpads tab always does, and folders
+/// opened from it also need their (possibly WSL) location to be reachable without waking it.
+fn can_restore(config: &Config, path: &Path) -> bool {
+    if path == Path::new(SCRATCHPADS_ROOT) {
+        return true;
+    }
+    if config.scratchpad_tabs.contains_key(&folder_key(path)) { scratchpads::restorable_now(path) } else { path.is_dir() }
 }
 
 fn viewport_id(window: WindowId) -> ViewportId {
@@ -229,6 +246,14 @@ fn window_title(root: Option<&Path>) -> String {
     }
 }
 
+/// What names the window: the active folder, or the label of a scratchpad tab.
+fn window_title_of(state: &WindowState) -> String {
+    match state.active_tab() {
+        Some(tab) if tab.scratchpads.is_some() || tab.scratchpad_name.is_some() => format!("{} — {APP_NAME}", tab.label()),
+        tab => window_title(tab.map(|t| t.root.as_path())),
+    }
+}
+
 impl ImageMozApp {
     pub fn new(cc: &eframe::CreationContext, startup: Startup, cli: Option<OpenTarget>, instance: Option<Primary>) -> Self {
         // Ctrl+= / Ctrl+- resize the thumbnails here, not the whole UI.
@@ -245,7 +270,12 @@ impl ImageMozApp {
         for (i, plan) in plans.iter().enumerate() {
             let mut state = WindowState::default();
             for folder in &plan.folders {
-                state.open_folder(ctx, &config, folder.clone());
+                if folder == Path::new(SCRATCHPADS_ROOT) {
+                    state.open_scratchpads();
+                    continue;
+                }
+                let index = state.open_folder(ctx, &config, folder.clone());
+                state.tabs[index].scratchpad_name = config.scratchpad_tabs.get(&folder_key(folder)).cloned();
             }
             state.activate(plan.active);
             let id = if i == 0 {
@@ -292,6 +322,8 @@ impl ImageMozApp {
             open_requested: false,
             toast: None,
             native_theme: HashMap::new(),
+            had_focus: HashMap::new(),
+            focus_regained: HashSet::new(),
             pending_copy: None,
             instance,
             published_target: 0,
@@ -340,6 +372,12 @@ impl ImageMozApp {
             self.config.session = session;
             self.touch_config();
         }
+        let names: BTreeMap<String, String> =
+            self.windows.iter().flat_map(|w| w.state.scratchpad_tab_names()).collect();
+        if self.config.scratchpad_tabs != names {
+            self.config.scratchpad_tabs = names;
+            self.touch_config();
+        }
     }
 
     /// Opens the folder in a new tab of `dest`, or shows the one that already has it in any window.
@@ -365,6 +403,72 @@ impl ImageMozApp {
     fn open_path(&mut self, ctx: &Context, path: &Path) {
         if let Some(target) = OpenTarget::from_path(path) {
             self.open_target(ctx, target, self.cur);
+        }
+    }
+
+    /// Shows the Scratchpads tab wherever it is open, or opens it in the current window; either way it rescans.
+    fn open_scratchpads_tab(&mut self, ctx: &Context) {
+        let window = match self.windows.find_folder(Path::new(SCRATCHPADS_ROOT)) {
+            Some((window, index)) => {
+                self.windows.state_mut(window).activate(index);
+                window
+            }
+            None => {
+                self.windows.state_mut(self.cur).open_scratchpads();
+                self.cur
+            }
+        };
+        if window != self.cur {
+            self.raise(ctx, window);
+        }
+        self.scan_scratchpads(ctx, window);
+        ctx.request_repaint();
+    }
+
+    /// Starts a scratchpad scan for the Scratchpads tab `window` shows.
+    fn scan_scratchpads(&mut self, ctx: &Context, window: WindowId) {
+        let request = ScanRequest {
+            filter: self.config.scratchpads.sources,
+            cache_path: self.config_path.with_file_name(CACHE_FILE),
+            wake: wake(ctx),
+        };
+        if let Some(scanner) = self.windows.state_mut(window).active_tab_mut().and_then(|t| t.scratchpads.as_mut()) {
+            scanner.request(request);
+        }
+    }
+
+    /// Opens a scratchpad folder in a recursive folder tab, or shows the tab that already has it.
+    fn open_scratchpad_folder(&mut self, ctx: &Context, folder: PathBuf, name: String) {
+        if self.windows.find_folder(&folder).is_none() {
+            let settings = FolderSettings { recursive: true, ..self.config.folder_settings(&folder) };
+            if self.config.set_folder_settings(&folder, settings) {
+                self.touch_config();
+            }
+        }
+        let window = self.open_target(ctx, OpenTarget { folder: folder.clone(), select: None }, self.cur);
+        let state = self.windows.state_mut(window);
+        if let Some(index) = state.find(&folder) {
+            state.tabs[index].scratchpad_name = Some(name);
+        }
+    }
+
+    /// Retitles the tabs opened from a scratchpad after a scan, so renamed sessions follow.
+    fn refresh_scratchpad_names(&mut self) {
+        let mut names: HashMap<String, String> = HashMap::new();
+        for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            if let Some(scanner) = tab.scratchpads.as_mut()
+                && std::mem::take(&mut scanner.fresh)
+            {
+                names.extend(scanner.rows.iter().map(|r| (folder_key(&r.path), r.name())));
+            }
+        }
+        if names.is_empty() {
+            return;
+        }
+        for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            if let Some(name) = names.get(&folder_key(&tab.root)).filter(|_| tab.scratchpad_name.is_some()) {
+                tab.scratchpad_name = Some(name.clone());
+            }
         }
     }
 
@@ -425,6 +529,7 @@ impl ImageMozApp {
             .map(|t| (&mut t.library, &mut t.gallery))
             .collect();
         self.thumbs.poll(ctx, &mut owners);
+        self.refresh_scratchpad_names();
     }
 
     /// Reads what the viewport reports about its window. Returns where the drawing area sits on screen,
@@ -434,6 +539,12 @@ impl ImageMozApp {
         let scale = ctx.pixels_per_point();
         if id == ROOT {
             self.root_scale = scale;
+        }
+        let focused = info.focused == Some(true);
+        if focused && self.had_focus.insert(id, true) != Some(true) {
+            self.focus_regained.insert(id);
+        } else if !focused {
+            self.had_focus.insert(id, false);
         }
         if info.focused == Some(true) {
             let held_by_restore = self.restore_focus.is_some_and(|(want, _)| want != id);
@@ -624,6 +735,7 @@ impl ImageMozApp {
 
         match ctx.input_mut(tab_shortcut) {
             Some(TabShortcut::New) => self.open_requested = true,
+            Some(TabShortcut::Scratchpads) => self.open_scratchpads_tab(ctx),
             Some(TabShortcut::CloseActive) => self.close_tab(ctx, self.windows.state(self.cur).active),
             Some(TabShortcut::Cycle(delta)) => {
                 self.windows.state_mut(self.cur).cycle(delta);
@@ -682,7 +794,11 @@ impl ImageMozApp {
             }
         }
         if rescan && let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() {
-            tab.refresh(&mut self.thumbs);
+            if tab.scratchpads.is_some() {
+                self.scan_scratchpads(ctx, self.cur);
+            } else {
+                tab.refresh(&mut self.thumbs);
+            }
         }
         self.handle_gallery_keys(ctx);
     }
@@ -921,7 +1037,30 @@ impl ImageMozApp {
         }
     }
 
+    fn scratchpads_central(&mut self, ui: &mut egui::Ui) {
+        let Some(scanner) = self.windows.state(self.cur).active_tab().and_then(|t| t.scratchpads.as_ref()) else { return };
+        let rows = scratchpads::visible(&scanner.rows, &self.config.scratchpads);
+        let event = scratchpads_ui::list(ui, &rows, scanner);
+        let ctx = ui.ctx().clone();
+        match event {
+            Some(scratchpads_ui::RowEvent::Open { path, name }) => self.open_scratchpad_folder(&ctx, path, name),
+            Some(scratchpads_ui::RowEvent::CopyPath(path)) => {
+                let message = match platform::copy_text(&path.display().to_string()) {
+                    Ok(()) => "Chemin copié".to_string(),
+                    Err(e) => format!("Copie impossible : {e}"),
+                };
+                self.notify(&ctx, self.cur, message);
+            }
+            Some(scratchpads_ui::RowEvent::Reveal(path)) => platform::reveal_in_explorer(&path),
+            None => {}
+        }
+    }
+
     fn central(&mut self, ui: &mut egui::Ui) {
+        if self.windows.state(self.cur).active_tab().is_some_and(|t| t.scratchpads.is_some()) {
+            self.scratchpads_central(ui);
+            return;
+        }
         let win = self.windows.state_mut(self.cur);
         let Some(tab) = win.tabs.get_mut(win.active) else {
             self.open_requested |= empty::show(ui);
@@ -1028,7 +1167,7 @@ fn message(ui: &mut egui::Ui, text: &str, with_open: bool) -> bool {
 
 impl ImageMozApp {
     fn sync_title(&mut self, ctx: &Context, id: WindowId) {
-        let title = window_title(self.windows.state(id).active_tab().map(|t| t.root.as_path()));
+        let title = window_title_of(self.windows.state(id));
         let Some(window) = self.windows.get_mut(id) else { return };
         // Other windows get their title through their viewport builder.
         if id == ROOT && window.title != title {
@@ -1102,8 +1241,23 @@ impl ImageMozApp {
         if let Some(start) = &mut filter.since {
             *start = since;
         }
-        let has_tab = win.active_tab().is_some();
-        let events = if previewing || win.tabs.is_empty() {
+        let has_tab = win.active_tab().is_some_and(|t| t.scratchpads.is_none());
+        let on_scratchpads = win.active_tab().is_some_and(|t| t.scratchpads.is_some());
+        let mut pads_events = scratchpads_ui::HeaderEvents::default();
+        let events = if on_scratchpads {
+            let frame = Frame::NONE.fill(theme::palette(&ctx).toolbar_bg).inner_margin(Margin::symmetric(10, 0));
+            let scanner = win.active_tab().and_then(|t| t.scratchpads.as_ref());
+            if let Some(scanner) = scanner {
+                let shown = scratchpads::visible(&scanner.rows, &self.config.scratchpads).len();
+                let settings = &mut self.config.scratchpads;
+                pads_events = egui::Panel::top(Id::new(("toolbar", id)))
+                    .frame(frame)
+                    .exact_size(toolbar::HEIGHT)
+                    .show(ui, |ui| scratchpads_ui::header(ui, settings, scanner, shown))
+                    .inner;
+            }
+            toolbar::ToolbarEvents::default()
+        } else if previewing || win.tabs.is_empty() {
             toolbar::ToolbarEvents::default()
         } else {
             let frame = Frame::NONE.fill(theme::palette(&ctx).toolbar_bg).inner_margin(Margin::symmetric(10, 0));
@@ -1179,8 +1333,18 @@ impl ImageMozApp {
             egui::CentralPanel::default().frame(frame).show(ui, |ui| self.central(ui));
         }
 
-        if events.config_changed {
+        if events.config_changed || pads_events.settings_changed {
             self.touch_config();
+        }
+        if pads_events.refresh || pads_events.sources_changed || (self.focus_regained.remove(&id) && on_scratchpads) {
+            self.scan_scratchpads(&ctx, id);
+        }
+        let unloaded = self.windows.state(id).active_tab().and_then(|t| t.scratchpads.as_ref()).is_some_and(|s| !s.loaded && !s.is_loading());
+        if unloaded {
+            self.scan_scratchpads(&ctx, id);
+        }
+        if events.scratchpads {
+            self.open_scratchpads_tab(&ctx);
         }
         // Before the tab events: the toolbar edited the tab that was active when it was drawn.
         if has_tab {
@@ -1240,7 +1404,7 @@ impl ImageMozApp {
 
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
         let Some(window) = self.windows.get(id) else { return };
-        let title = window_title(window.state.active_tab().map(|t| t.root.as_path()));
+        let title = window_title_of(&window.state);
         let builder = window_builder(title, window.initial, self.scale, self.icon.clone());
         ctx.show_viewport_immediate(viewport_id(id), builder, |ui, _class| self.show_window(ui, id));
     }
@@ -1321,6 +1485,8 @@ mod tests {
         assert_eq!(shortcut_for(Key::Tab, true, false), Some(TabShortcut::Cycle(-1)));
         assert_eq!(shortcut_for(Key::T, false, false), Some(TabShortcut::New));
         assert_eq!(shortcut_for(Key::W, false, false), Some(TabShortcut::CloseActive));
+        assert_eq!(shortcut_for(Key::S, true, false), Some(TabShortcut::Scratchpads));
+        assert_eq!(shortcut_for(Key::S, false, false), None);
         for key in [Key::Tab, Key::T, Key::W, Key::Num1, Key::P, Key::Space] {
             assert_eq!(shortcut_for(key, false, true), None, "{key:?} without Ctrl");
         }

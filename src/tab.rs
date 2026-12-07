@@ -14,6 +14,7 @@ use crate::geometry;
 use crate::layout::{self, Dir};
 use crate::library::{self, Entry, FsChange, Library, SortOrder};
 use crate::preview::PreviewState;
+use crate::scratchpads::Scanner;
 use crate::selection::Selection;
 use crate::ui::gallery::{Gallery, Thumbs};
 use crate::watcher::FolderWatcher;
@@ -21,6 +22,9 @@ use crate::watcher::FolderWatcher;
 type ScanResult = io::Result<Vec<Entry>>;
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Stand-in root of the Scratchpads tab: it matches no real folder, so `find` can look it up like one.
+pub const SCRATCHPADS_ROOT: &str = "<scratchpads>";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FolderIssue {
@@ -109,6 +113,10 @@ pub struct Tab {
     pub unseen: usize,
     /// True for the tab its window shows.
     pub visible: bool,
+    /// Set on the built-in Scratchpads tab, which has no library, watcher or folder scan.
+    pub scratchpads: Option<Scanner>,
+    /// Session name of a folder tab opened from a scratchpad; it replaces the folder name as the label.
+    pub scratchpad_name: Option<String>,
     /// Image to select once the scan lists it.
     pending_select: Option<PathBuf>,
     watcher: Option<FolderWatcher>,
@@ -123,8 +131,22 @@ pub struct Tab {
 
 impl Tab {
     pub fn open(ctx: &Context, root: PathBuf, settings: FolderSettings) -> Self {
+        let mut tab = Self::blank(root, settings);
+        tab.arm_watcher(ctx);
+        tab.start_scan(ctx);
+        tab
+    }
+
+    /// The built-in Scratchpads tab; its scans are driven by the app.
+    pub fn open_scratchpads() -> Self {
+        let mut tab = Self::blank(PathBuf::from(SCRATCHPADS_ROOT), FolderSettings::default());
+        tab.scratchpads = Some(Scanner::default());
+        tab
+    }
+
+    fn blank(root: PathBuf, settings: FolderSettings) -> Self {
         let (change_tx, changes) = crossbeam_channel::unbounded();
-        let mut tab = Self {
+        Self {
             id: NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed),
             library: Library::new(root.clone(), settings.recursive),
             root,
@@ -140,6 +162,8 @@ impl Tab {
             folder_issue: None,
             unseen: 0,
             visible: false,
+            scratchpads: None,
+            scratchpad_name: None,
             pending_select: None,
             watcher: None,
             change_tx,
@@ -148,10 +172,7 @@ impl Tab {
             scan_is_initial: true,
             rescan_wanted: false,
             deferred: Vec::new(),
-        };
-        tab.arm_watcher(ctx);
-        tab.start_scan(ctx);
-        tab
+        }
     }
 
     /// Re-reads the folder from scratch with new settings: new library, watcher and scan.
@@ -178,10 +199,24 @@ impl Tab {
     }
 
     pub fn label(&self) -> String {
+        if self.scratchpads.is_some() {
+            return "Scratchpads".to_owned();
+        }
+        if let Some(name) = &self.scratchpad_name {
+            return name.clone();
+        }
         match self.root.file_name() {
             Some(name) => name.to_string_lossy().into_owned(),
             None => self.root.display().to_string(),
         }
+    }
+
+    /// Hover text of the tab: its folder's full path.
+    pub fn tooltip(&self) -> String {
+        if self.scratchpads.is_some() {
+            return "Scratchpads de Claude Code (Ctrl+Maj+S)".to_owned();
+        }
+        self.root.display().to_string()
     }
 
     /// The watcher is armed and its folder still there.
@@ -300,6 +335,10 @@ impl Tab {
 
     /// Collects scan results and watcher events; at most one scan runs at a time.
     pub fn pump(&mut self, ctx: &Context, thumbs: &mut Thumbs) {
+        if let Some(scanner) = &mut self.scratchpads {
+            scanner.poll();
+            return;
+        }
         if let Some(scan) = &self.scan {
             match scan.try_recv() {
                 Ok(result) => {
@@ -480,6 +519,16 @@ impl WindowState {
         tab.gallery.activate();
     }
 
+    /// Shows the Scratchpads tab, opening it when there is none. Returns its index.
+    pub fn open_scratchpads(&mut self) -> usize {
+        let index = self.find(Path::new(SCRATCHPADS_ROOT)).unwrap_or_else(|| {
+            self.tabs.push(Tab::open_scratchpads());
+            self.tabs.len() - 1
+        });
+        self.activate(index);
+        index
+    }
+
     /// Shows the tab of `folder`, opening one when there is none. Returns its index.
     pub fn open_folder(&mut self, ctx: &Context, config: &Config, folder: PathBuf) -> usize {
         let index = match self.find(&folder) {
@@ -539,8 +588,14 @@ impl WindowState {
         }
     }
 
+    /// The Scratchpads tab is stored under its stand-in root.
     pub fn session(&self) -> WindowSession {
         WindowSession { tabs: self.tabs.iter().map(|t| t.root.clone()).collect(), active: self.active, bounds: None }
+    }
+
+    /// Folder key to name of the tabs opened from a scratchpad.
+    pub fn scratchpad_tab_names(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        self.tabs.iter().filter_map(|t| Some((config::folder_key(&t.root), t.scratchpad_name.clone()?)))
     }
 }
 
@@ -615,6 +670,31 @@ mod tests {
         window.cycle(1);
         assert_eq!([window.tabs[0].visible, window.tabs[1].visible], [true, false]);
         assert_eq!(window.tabs[0].unseen, 0);
+    }
+
+    #[test]
+    fn the_scratchpads_tab_is_unique_and_stored_in_the_session() {
+        let (_root, d) = dirs(2);
+        let mut window = window_of(&d);
+        let first = window.open_scratchpads();
+        assert_eq!(window.open_scratchpads(), first);
+        assert_eq!((window.tabs.len(), window.active), (3, 2));
+        let stored = window.session();
+        assert_eq!(stored.tabs, [d[0].clone(), d[1].clone(), PathBuf::from(SCRATCHPADS_ROOT)]);
+        assert_eq!(stored.active, 2);
+        let (tabs, active) = restore_plan(&stored, |p| p.to_string_lossy() == SCRATCHPADS_ROOT || p.is_dir());
+        assert_eq!((tabs.len(), active), (3, 2));
+    }
+
+    #[test]
+    fn a_tab_opened_from_a_scratchpad_is_labelled_with_its_session_and_remembered() {
+        let (_root, d) = dirs(2);
+        let mut window = window_of(&d);
+        window.tabs[1].scratchpad_name = Some("Demo session".to_owned());
+        assert_eq!(window.tabs[1].label(), "Demo session");
+        assert_eq!(window.tabs[0].label(), "Dir0");
+        let names: Vec<_> = window.scratchpad_tab_names().collect();
+        assert_eq!(names, [(config::folder_key(&d[1]), "Demo session".to_owned())]);
     }
 
     #[test]

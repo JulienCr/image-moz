@@ -19,6 +19,8 @@ const CONTROL: f32 = 28.0;
 #[derive(Default)]
 pub struct ToolbarEvents {
     pub open: bool,
+    /// The Scratchpads button was pressed.
+    pub scratchpads: bool,
     /// The recursive toggle flipped: the folder must be re-read and re-watched.
     pub recursive_changed: bool,
     /// A global setting changed.
@@ -124,7 +126,7 @@ fn left_group_width(ui: &Ui, r: &Responsive, bento: bool) -> f32 {
     let segmented = 4.0 + 3.0 * 32.0 + 2.0 * 2.0;
     let sort = if r.sort_label { SORT_WIDTH } else { SORT_COMPACT_WIDTH };
     let gaps = (if bento { 12.0 } else { 11.0 }) - if r.separators { 0.0 } else { 4.0 };
-    open + separator
+    open + CONTROL + 4.0 + separator
         + chip_width(ui, icons::TREE_STRUCTURE, 14.0, label("Récursif"))
         + chip_width(ui, icons::LIST, 14.0, label("À plat"))
         + separator
@@ -176,16 +178,16 @@ fn separator(ui: &mut Ui, p: &Palette, visible: bool) {
     ui.add_space(12.0);
 }
 
-struct Button<'a> {
-    icon: &'a str,
-    icon_size: f32,
-    label: Option<&'a str>,
-    selected: bool,
-    filled: bool,
+pub(super) struct Button<'a> {
+    pub icon: &'a str,
+    pub icon_size: f32,
+    pub label: Option<&'a str>,
+    pub selected: bool,
+    pub filled: bool,
 }
 
 /// Ghost button: transparent at rest, `hover_bg` on hover; `filled` gives it a resting fill and border.
-fn button(ui: &mut Ui, b: Button) -> Response {
+pub(super) fn button(ui: &mut Ui, b: Button) -> Response {
     let p = theme::palette(ui.ctx());
     let enabled = ui.is_enabled();
     let color = if b.selected { p.active_text } else if b.filled { p.text } else { p.text_muted };
@@ -411,7 +413,7 @@ pub fn quick_row(ui: &mut Ui, filter: &mut Filter, counts: &QuickCounts, since: 
         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
         let label = format!("Aujourd'hui {}", counts.today);
         let today = Button { icon: icons::CLOCK, icon_size: 14.0, label: Some(&label), selected: filter.since.is_some(), filled: false };
-        let tip = "Fichiers modifiés ou créés aujourd'hui";
+        let tip = "Fichiers modifiés ou créés depuis 8 h (la journée va de 8 h à 8 h)";
         if button(ui, today).on_hover_text(tip).clicked() {
             filter.since = if filter.since.is_some() { None } else { Some(since) };
         }
@@ -479,6 +481,10 @@ pub fn show(
         let open = Button { icon: icons::FOLDER_OPEN, icon_size: 16.0, label: narrow.open_label.then_some("Ouvrir"), selected: false, filled: true };
         if button(ui, open).on_hover_text("Ouvrir un dossier").clicked() {
             events.open = true;
+        }
+        let pads = Button { icon: icons::NOTE_PENCIL, icon_size: 16.0, label: None, selected: false, filled: false };
+        if button(ui, pads).on_hover_text("Scratchpads de Claude Code (Ctrl+Maj+S)").clicked() {
+            events.scratchpads = true;
         }
         separator(ui, p, narrow.separators);
 

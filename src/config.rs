@@ -1,5 +1,6 @@
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::SortOrder;
+use crate::scratchpads::ScratchpadSettings;
 use crate::ui::theme::ThemeChoice;
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
@@ -66,6 +67,9 @@ pub struct Config {
     pub target_size: f32,
     pub bento_rule: BentoRule,
     pub theme: ThemeChoice,
+    pub scratchpads: ScratchpadSettings,
+    /// Folder tabs opened from a scratchpad: folder key to the session name they are titled with.
+    pub scratchpad_tabs: BTreeMap<String, String>,
     pub folders: BTreeMap<String, FolderState>,
     /// Pre-session fields: read once by `migrate_legacy`, never written back.
     #[serde(skip_serializing)]
@@ -84,6 +88,8 @@ impl Default for Config {
             target_size: DEFAULT_SIZE,
             bento_rule: BentoRule::default(),
             theme: ThemeChoice::default(),
+            scratchpads: ScratchpadSettings::default(),
+            scratchpad_tabs: BTreeMap::new(),
             folders: BTreeMap::new(),
             last_folder: None,
             recursive: None,

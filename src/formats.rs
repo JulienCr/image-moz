@@ -7,6 +7,7 @@ use crate::blend::{self, BlendError};
 use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
+use crate::openexr;
 
 const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr",
@@ -32,6 +33,8 @@ pub enum DecodeError {
     Io(#[from] std::io::Error),
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
+    #[error("exr error: {0}")]
+    Exr(#[from] exr::error::Error),
     #[error("unsupported format")]
     Unsupported,
     #[error("model error: {0}")]
@@ -102,6 +105,9 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
             if cgbi::is_cgbi(&head) {
                 return Ok(cgbi::dimensions(&head)?);
             }
+            if extension(path).as_deref() == Some("exr") {
+                return Ok(openexr::dimensions(path)?);
+            }
             Ok(image::image_dimensions(path)?)
         }
     }
@@ -119,7 +125,8 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
         }
         Some(MediaKind::Blend) => Ok(still(blend_thumbnail(path)?)),
         Some(MediaKind::Image) => match extension(path).as_deref() {
-            Some("exr" | "hdr") => Ok(still(tonemap(&image::open(path)?.to_rgba32f()))),
+            Some("exr") => Ok(still(openexr::decode(path)?)),
+            Some("hdr") => Ok(still(tonemap(&image::open(path)?.to_rgba32f()))),
             _ => {
                 if cgbi::is_cgbi(&read_head(path)?) {
                     return Ok(still(cgbi::decode(&std::fs::read(path)?)?));

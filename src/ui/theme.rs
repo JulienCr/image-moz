@@ -333,6 +333,7 @@ pub mod icons {
     pub const SUN: &str = "\u{e472}";
     pub const MOON: &str = "\u{e330}";
     pub const MONITOR: &str = "\u{e32e}";
+    pub const NOTE_PENCIL: &str = "\u{e34c}";
 }
 
 #[cfg(test)]

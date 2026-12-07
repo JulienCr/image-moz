@@ -496,7 +496,7 @@ mod tests {
     }
 
     #[test]
-    fn today_filter_keeps_files_modified_or_created_since_midnight() {
+    fn today_filter_keeps_files_modified_or_created_since_the_given_instant() {
         let lib = lib_with(&[
             ("modified.png", 10, Some(-500)),
             ("created.png", -500, Some(10)),
