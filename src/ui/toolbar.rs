@@ -413,7 +413,7 @@ pub fn quick_row(ui: &mut Ui, filter: &mut Filter, counts: &QuickCounts, since: 
         ui.spacing_mut().item_spacing = vec2(4.0, 0.0);
         let label = format!("Aujourd'hui {}", counts.today);
         let today = Button { icon: icons::CLOCK, icon_size: 14.0, label: Some(&label), selected: filter.since.is_some(), filled: false };
-        let tip = "Fichiers modifiés ou créés aujourd'hui";
+        let tip = "Fichiers modifiés ou créés depuis 8 h (la journée va de 8 h à 8 h)";
         if button(ui, today).on_hover_text(tip).clicked() {
             filter.since = if filter.since.is_some() { None } else { Some(since) };
         }

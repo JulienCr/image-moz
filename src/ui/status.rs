@@ -48,13 +48,23 @@ pub fn local_date_text(t: SystemTime) -> String {
     date_text(DateTime::<Local>::from(t).naive_local(), Local::now().naive_local())
 }
 
-/// Local midnight of the current day.
+/// Hour at which a day starts for the "today" filter, so that a late night stays in one day.
+const DAY_START_HOUR: u32 = 8;
+
+/// The latest [`DAY_START_HOUR`] at or before `now`.
+fn day_start(now: NaiveDateTime) -> NaiveDateTime {
+    let date = (now - Duration::hours(DAY_START_HOUR.into())).date();
+    date.and_hms_opt(DAY_START_HOUR, 0, 0).unwrap_or_default()
+}
+
+/// Local start of the current day, see [`day_start`].
 pub fn start_of_today() -> SystemTime {
-    let midnight = Local::now().date_naive().and_hms_opt(0, 0, 0).unwrap_or_default();
-    // Midnight can be skipped by a DST change; the next hour is the first valid instant then.
-    let start = Local.from_local_datetime(&midnight).earliest().or_else(|| {
-        Local.from_local_datetime(&(midnight + Duration::hours(1))).earliest()
-    });
+    let wanted = day_start(Local::now().naive_local());
+    // A DST change can skip that time; the next hour is the first valid instant then.
+    let start = Local
+        .from_local_datetime(&wanted)
+        .earliest()
+        .or_else(|| Local.from_local_datetime(&(wanted + Duration::hours(1))).earliest());
     start.map_or(SystemTime::UNIX_EPOCH, SystemTime::from)
 }
 
@@ -217,6 +227,14 @@ pub fn show(ui: &mut Ui, info: &StatusInfo) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_day_runs_from_eight_to_eight() {
+        let at = |d: u32, h: u32, m: u32| chrono::NaiveDate::from_ymd_opt(2026, 12, d).unwrap().and_hms_opt(h, m, 0).unwrap();
+        assert_eq!(day_start(at(7, 7, 59)), at(6, 8, 0));
+        assert_eq!(day_start(at(7, 8, 0)), at(7, 8, 0));
+        assert_eq!(day_start(at(7, 23, 30)), at(7, 8, 0));
+    }
     use std::path::PathBuf;
 
     fn entry(size: u64, dims: Option<(u32, u32)>, rel_dir: &str) -> Entry {

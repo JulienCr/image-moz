@@ -114,7 +114,7 @@ Les dates sont relatives quand elles sont récentes : `aujourd'hui 14:32`,
 
 Le champ de la barre d'outils filtre sur le nom. Une rangée de puces sous la
 barre d'outils ajoute des filtres rapides : « Aujourd'hui » (fichiers modifiés
-ou créés depuis minuit) et un type par extension présente (`JPEG` compte comme
+ou créés depuis 8 h ; la journée va de 8 h à 8 h) et un type par extension présente (`JPEG` compte comme
 `JPG`, `TIFF` comme `TIF`), à sélection multiple. Les types sélectionnés
 s'additionnent entre eux ; nom, « Aujourd'hui » et types se combinent en ET. Les
 nombres portent sur tout le dossier, pas sur le résultat du filtre. Les types
