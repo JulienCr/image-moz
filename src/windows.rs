@@ -275,10 +275,13 @@ impl Windows {
         }
         let closed = std::mem::take(&mut self.root_closed);
         if self.list[0].viewer.is_none() && self.list[0].state.tabs.is_empty() && self.list.len() > 1 {
-            let donor = self.grid_window().filter(|&id| id != ROOT).or_else(|| {
-                let recent = self.recent.iter().rev().copied().find(|&id| id != ROOT && self.get(id).is_some());
-                recent.or(Some(self.list[1].id)).filter(|_| closed)
-            });
+            // The empty root is usually the most recent window, so it has to be skipped, not just rejected.
+            let pick = |grid_only: bool| {
+                let fits = |id: WindowId| id != ROOT && self.get(id).is_some_and(|w| !grid_only || w.viewer.is_none());
+                let recent = self.recent.iter().rev().copied().find(|&id| fits(id));
+                recent.or_else(|| self.list.iter().map(|w| w.id).find(|&id| fits(id)))
+            };
+            let donor = pick(true).or_else(|| pick(false).filter(|_| closed));
             if let Some(at) = donor.and_then(|donor| self.list.iter().position(|w| w.id == donor)) {
                 let donor = self.list.remove(at);
                 self.recent.retain(|&r| r != donor.id);
@@ -403,6 +406,18 @@ mod tests {
         assert!(windows.get(ROOT).unwrap().viewer.is_some() && windows.get(other).is_none());
         assert_eq!(windows.session().windows[0].tabs, before.windows[0].tabs);
         assert_eq!(windows.grid_window(), None);
+    }
+
+    #[test]
+    fn an_emptied_root_takes_over_another_grid_even_when_used_last() {
+        let (_root, d) = dirs(2);
+        let (mut windows, other) = two_windows(&d, 1);
+        windows.add_viewer(viewer(&d[0]), None);
+        windows.touch(ROOT);
+        windows.state_mut(ROOT).close(0);
+        assert!(matches!(windows.settle()[..], [Change::Promoted(_)]));
+        assert!(windows.get(other).is_none());
+        assert_eq!(roots(windows.state(ROOT)), [d[1].clone()]);
     }
 
     #[test]

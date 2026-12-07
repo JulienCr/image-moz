@@ -264,10 +264,7 @@ fn file_data_object(files: &[PathBuf]) -> Result<IDataObject, PlatformError> {
 pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
     let object = file_data_object(files)?;
     let hwnd = to_handle(hwnd);
-    // A cancelled drag is reported as an error and is not one.
-    if let Err(e) = unsafe { SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY) } {
-        log::debug!("drag ended without a drop: {e}");
-    }
+    let dragged = unsafe { SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY) };
     // The drag loop swallowed the release, which would leave the window believing the button is held.
     let mut at = POINT::default();
     unsafe {
@@ -276,6 +273,7 @@ pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
             let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(packed));
         }
     }
+    dragged?;
     Ok(())
 }
 

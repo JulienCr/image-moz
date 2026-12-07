@@ -383,6 +383,10 @@ impl ImageMozApp {
             self.config.session = session;
             self.touch_config();
         }
+        // With only viewers left the stored session is the parked one, whose tab names must survive too.
+        if self.windows.grid_window().is_none() {
+            return;
+        }
         let names: BTreeMap<String, String> =
             self.windows.iter().flat_map(|w| w.state.scratchpad_tab_names()).collect();
         if self.config.scratchpad_tabs != names {

@@ -202,7 +202,7 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
     let name = fit_text(ui, &info.name, semibold(13.0), STRONG, max_x - x);
     let name_width = name.size().x;
     let handle = Rect::from_min_size(pos2(x, cy - 14.0), vec2(name_width, 28.0));
-    let handle = ui.interact(handle, Id::new(("preview-chrome", "name")), Sense::drag());
+    let handle = ui.interact(handle, Id::new(("preview-chrome", "name")), Sense::click_and_drag());
     if handle.drag_started_by(PointerButton::Primary) {
         nav = Some(Nav::DragFile);
     }
