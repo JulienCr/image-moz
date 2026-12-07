@@ -139,6 +139,8 @@ compte.
 | `Ctrl+C` | copie **les fichiers** sélectionnés (format fichier, collable dans l'Explorateur) **et** le **bitmap** de l'image focus (collable dans Discord, Claude, etc.), sur le même presse-papier |
 | `Ctrl+Alt+C` | copie le ou les chemins absolus, un par ligne |
 | `Espace` | aperçu plein cadre |
+| `Ctrl+Espace` | visualiseur dans une fenêtre à part (§9) |
+| glisser une tuile | copie le fichier original (ou la sélection si la tuile en fait partie) vers une autre application |
 | `P` | épingle / désépingle |
 | `1` `2` `3` | grille / justified / bento |
 | `F5` | rescan |
@@ -154,6 +156,19 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 - Ajusté à la fenêtre à l'ouverture ; molette = zoom centré sur le curseur ;
   glisser = déplacement ; `0` = revenir à l'ajustement.
 - Ctrl+C / Ctrl+Alt+C fonctionnent aussi dans l'aperçu.
+- Glisser le nom du fichier, dans la bannière, copie le fichier vers une autre
+  application.
+
+### Visualiseur détaché
+
+- `Ctrl+Espace` (depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
+  fenêtre, indépendante, avec les commandes de l'aperçu ; `Échap` ou `Espace` la
+  ferme.
+- Ses flèches parcourent la liste de la grille telle qu'elle était à l'ouverture.
+  Un fichier réécrit est rechargé, un fichier supprimé est signalé puis sauté.
+- Elle s'ouvre là où était le dernier visualiseur utilisé, en cascade si la place
+  est prise. Elle reste ouverte quand la grille se ferme et n'est pas restaurée
+  au lancement.
 
 ## 10. Cache des miniatures
 
@@ -168,7 +183,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
 onglet actif, position et taille des fenêtres), layout, taille, règle Bento,
-réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
+position du visualiseur détaché (§9), réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
 onglet de la session si aucune session n'est enregistrée.

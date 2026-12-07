@@ -35,6 +35,8 @@ use crate::windows::{Change, Placement, ROOT, Step, WindowId, WindowPlan, Window
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const SIZE_STEP: f32 = 16.0;
+/// How long after a drag out its own files, dropped back on us, are ignored.
+const OWN_DROP_FOR: Duration = Duration::from_secs(1);
 const TOAST_DURATION: Duration = Duration::from_secs(2);
 const APP_NAME: &str = "Image Moz";
 const DEFAULT_SIZE: (f32, f32) = (1200.0, 800.0);
@@ -137,6 +139,10 @@ pub struct ImageMozApp {
     /// The window whose UI is being built; every per-window method acts on it.
     cur: WindowId,
     drag: Option<TabDrag>,
+    /// Files to drag out of a window once its frame is built.
+    drag_out: Option<(WindowId, Vec<PathBuf>)>,
+    /// What was dragged out last, and when that drag ended.
+    dragged_out: Option<(Vec<PathBuf>, Instant)>,
     icon: Option<Arc<IconData>>,
     /// Pixels per point a new window starts with, used to turn stored pixels into points.
     scale: f32,
@@ -318,6 +324,8 @@ impl ImageMozApp {
             windows,
             cur: ROOT,
             drag: None,
+            drag_out: None,
+            dragged_out: None,
             icon,
             scale,
             root_scale: scale,
@@ -682,6 +690,17 @@ impl ImageMozApp {
         }
     }
 
+    fn run_drag_out(&mut self, ctx: &Context) {
+        let Some((window, files)) = self.drag_out.take() else { return };
+        let hwnd = self.windows.get(window).and_then(|w| w.hwnd).or_else(platform::foreground_own_window);
+        let Some(hwnd) = hwnd.filter(|_| platform::primary_button_down()) else { return };
+        if let Err(e) = platform::drag_files(hwnd, &files) {
+            self.notify(ctx, window, format!("Glisser impossible : {e}"));
+        }
+        self.dragged_out = Some((files, Instant::now()));
+        ctx.request_repaint();
+    }
+
     fn begin_frame(&mut self, ctx: &Context) {
         self.closing.clear();
         for window in self.windows.iter_mut() {
@@ -695,6 +714,7 @@ impl ImageMozApp {
 
     fn end_frame(&mut self, ctx: &Context) {
         self.update_drag(ctx);
+        self.run_drag_out(ctx);
         let mut changes = Vec::new();
         for id in std::mem::take(&mut self.closing) {
             changes.extend(self.windows.close_window(id).unwrap_or_default());
@@ -736,6 +756,10 @@ impl ImageMozApp {
     fn handle_input(&mut self, ctx: &Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for path in dropped {
+            let own = self.dragged_out.as_ref().is_some_and(|(files, at)| at.elapsed() < OWN_DROP_FOR && files.contains(&path));
+            if own {
+                continue;
+            }
             self.open_path(ctx, &path);
         }
 
@@ -1072,6 +1096,7 @@ impl ImageMozApp {
         match nav {
             Some(preview_view::Nav::Close) => self.close_current(&ctx),
             Some(preview_view::Nav::Step(delta)) => viewer.step(&ctx, delta),
+            Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, vec![absolute(&viewer.preview.path)])),
             None => {}
         }
     }
@@ -1273,6 +1298,9 @@ impl ImageMozApp {
         tab.remap_selection(ui.ctx());
         tab.resolve_pending_select(ui.ctx());
         apply_tile_events(tab, &out);
+        if out.drag_started.is_some() {
+            self.drag_out = Some((self.cur, tab.selected_paths()));
+        }
         if out.config_changed {
             self.config_dirty = true;
         }
@@ -1327,6 +1355,11 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
         } else {
             tab.selection.click(c.id);
         }
+    }
+    if let Some(id) = out.drag_started
+        && !tab.selection.contains(id)
+    {
+        tab.selection.click(id);
     }
     if let Some(id) = out.double_clicked {
         tab.selection.click(id);
@@ -1527,6 +1560,7 @@ impl ImageMozApp {
                 match nav {
                     Some(preview_view::Nav::Close) => tab.preview = None,
                     Some(preview_view::Nav::Step(delta)) => tab.step_preview(&ctx, delta),
+                    Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, tab.selected_paths())),
                     None => {}
                 }
             }

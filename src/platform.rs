@@ -5,10 +5,11 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BI_BITFIELDS, BITMAPV5HEADER, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+    BI_BITFIELDS, BITMAPV5HEADER, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, ScreenToClient,
 };
+use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -18,9 +19,13 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
-use windows::Win32::UI::Shell::{DROPFILES, DragQueryFileW, HDROP, ShellExecuteW};
+use windows::Win32::System::Ole::DROPEFFECT_COPY;
+use windows::Win32::UI::Shell::{
+    BHID_DataObject, DROPFILES, DragQueryFileW, HDROP, ILFree, SHCreateShellItemArrayFromIDLists, SHDoDragDrop,
+    SHParseDisplayName, ShellExecuteW,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
+    EnumWindows, GA_ROOT, GW_OWNER, PostMessageW, WM_LBUTTONUP, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindow,
     GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SM_SWAPBUTTON, SW_RESTORE, SW_SHOWNORMAL,
     SetForegroundWindow, ShowWindowAsync, WindowFromPoint,
 };
@@ -231,6 +236,49 @@ pub fn read_text() -> Result<String, PlatformError> {
     }
 }
 
+/// The shell's data object for `files`, as Explorer would hand it out; vanished files are left out.
+fn file_data_object(files: &[PathBuf]) -> Result<IDataObject, PlatformError> {
+    let mut ids = Vec::with_capacity(files.len());
+    for file in files {
+        let wide = utf16_nul(file.as_os_str());
+        let mut id = std::ptr::null_mut();
+        match unsafe { SHParseDisplayName(PCWSTR(wide.as_ptr()), None, &mut id, 0, None) } {
+            Ok(()) => ids.push(id.cast_const()),
+            Err(e) => log::warn!("cannot drag {}: {e}", file.display()),
+        }
+    }
+    if ids.is_empty() {
+        return Err(PlatformError::FormatMissing);
+    }
+    let object = unsafe { SHCreateShellItemArrayFromIDLists(&ids) }
+        .and_then(|array| unsafe { array.BindToHandler(None, &BHID_DataObject) });
+    for id in ids {
+        unsafe { ILFree(Some(id)) };
+    }
+    Ok(object?)
+}
+
+/// Runs a copy-only drag of `files` out of the window `hwnd` until the button comes up.
+///
+/// Blocks in a modal loop, on the thread that initialized OLE.
+pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
+    let object = file_data_object(files)?;
+    let hwnd = to_handle(hwnd);
+    // A cancelled drag is reported as an error and is not one.
+    if let Err(e) = unsafe { SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY) } {
+        log::debug!("drag ended without a drop: {e}");
+    }
+    // The drag loop swallowed the release, which would leave the window believing the button is held.
+    let mut at = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut at).is_ok() && ScreenToClient(hwnd, &mut at).as_bool() {
+            let packed = (at.x as u16 as isize) | ((at.y as u16 as isize) << 16);
+            let _ = PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(packed));
+        }
+    }
+    Ok(())
+}
+
 /// Opens `path` with its default application; failures are logged, never raised.
 pub fn open_default(path: &Path) {
     let wide = utf16_nul(path.as_os_str());
@@ -393,6 +441,39 @@ pub fn monitor_work_areas() -> Vec<PxRect> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drag_carries_the_files_that_still_exist() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{OleInitialize, ReleaseStgMedium};
+
+        let _ = unsafe { OleInitialize(None) };
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("é a.png"), dir.path().join("b.exr"));
+        std::fs::write(&a, b"x").unwrap();
+        std::fs::write(&b, b"y").unwrap();
+
+        let object = file_data_object(&[a.clone(), dir.path().join("gone.png"), b.clone()]).unwrap();
+        let format = FORMATETC {
+            cfFormat: CF_HDROP as u16,
+            ptd: std::ptr::null_mut(),
+            dwAspect: DVASPECT_CONTENT.0,
+            lindex: -1,
+            tymed: TYMED_HGLOBAL.0 as u32,
+        };
+        let mut medium = unsafe { object.GetData(&format) }.unwrap();
+        let hdrop = HDROP(unsafe { medium.u.hGlobal }.0);
+        let names: Vec<String> = (0..unsafe { DragQueryFileW(hdrop, u32::MAX, None) })
+            .map(|i| {
+                let mut buf = [0u16; 1024];
+                let n = unsafe { DragQueryFileW(hdrop, i, Some(&mut buf)) } as usize;
+                let path = PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
+                path.file_name().unwrap().to_string_lossy().into_owned()
+            })
+            .collect();
+        unsafe { ReleaseStgMedium(&mut medium) };
+        assert_eq!(names, ["é a.png", "b.exr"]);
+    }
 
     #[test]
     #[ignore = "overwrites the system clipboard"]

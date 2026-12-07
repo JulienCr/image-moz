@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Id, Rect, Response, Sense, Ui, Vec2, pos2,
-    vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Id, PointerButton, Rect, Response, Sense,
+    Ui, Vec2, pos2, vec2,
 };
 
 use super::preview_view::{Info, NOTCH_FACTOR, Nav};
@@ -201,6 +201,12 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
 
     let name = fit_text(ui, &info.name, semibold(13.0), STRONG, max_x - x);
     let name_width = name.size().x;
+    let handle = Rect::from_min_size(pos2(x, cy - 14.0), vec2(name_width, 28.0));
+    let handle = ui.interact(handle, Id::new(("preview-chrome", "name")), Sense::drag());
+    if handle.drag_started_by(PointerButton::Primary) {
+        nav = Some(Nav::DragFile);
+    }
+    handle.on_hover_cursor(CursorIcon::Grab).on_hover_text("Glisser pour copier le fichier ailleurs");
     ui.painter().galley(pos2(x, cy - name.size().y / 2.0), name, Color32::PLACEHOLDER);
     x += name_width + GAP;
 

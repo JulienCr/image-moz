@@ -42,6 +42,8 @@ pub struct Info {
 pub enum Nav {
     Close,
     Step(isize),
+    /// The file name in the banner is being dragged out.
+    DragFile,
 }
 
 /// Draws the preview in the remaining space; `thumb` stands in until the original is decoded.
