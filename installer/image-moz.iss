@@ -89,3 +89,18 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.3mf\shell\ImageMoz
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.blend\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.blend\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.blend\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.svg\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.psd\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heic\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""

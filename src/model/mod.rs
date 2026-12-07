@@ -15,6 +15,9 @@ use std::path::Path;
 use bytemuck::{Pod, Zeroable};
 use glam::Vec3;
 
+/// Ceiling on instantiated vertices (and 3MF component visits), so a fan-out cannot exhaust memory.
+const MAX_INSTANCE_COST: usize = 20_000_000;
+
 pub const DEFAULT_COLOR: [f32; 4] = [0.8, 0.8, 0.8, 1.0];
 
 #[repr(C)]
@@ -137,9 +140,28 @@ pub fn load(path: &Path) -> Result<Scene, ModelError> {
     Ok(scene)
 }
 
+/// Preview embedded in a model file, for when its mesh cannot be loaded.
+pub fn embedded_preview(path: &Path) -> Option<image::RgbaImage> {
+    let is_3mf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("3mf"));
+    if is_3mf { threemf::embedded_thumbnail(path) } else { None }
+}
+
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/3d")
         .join(name)
+}
+
+/// Writes a zip archive of `(name, bytes)` entries, for building synthetic 3MF packages.
+#[cfg(test)]
+pub(crate) fn write_zip(path: &Path, entries: &[(&str, Vec<u8>)]) {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in entries {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
 }

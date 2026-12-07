@@ -1,9 +1,18 @@
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::BufReader;
 use std::path::Path;
 
-use glam::{Mat3, Mat4, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 
-use super::{DEFAULT_COLOR, Material, ModelError, Primitive, Scene, SceneCamera, UpAxis, Vertex};
+use super::{
+    DEFAULT_COLOR, MAX_INSTANCE_COST, Material, ModelError, Primitive, Scene, SceneCamera, UpAxis,
+    Vertex,
+};
+
+const INSTANCING: &str = "EXT_mesh_gpu_instancing";
+
+type Import = (::gltf::Document, Vec<::gltf::buffer::Data>, Vec<::gltf::image::Data>);
 
 impl From<::gltf::Error> for ModelError {
     fn from(e: ::gltf::Error) -> Self {
@@ -14,8 +23,22 @@ impl From<::gltf::Error> for ModelError {
     }
 }
 
+/// `gltf::import` minus its refusal of files that require extensions it does not know:
+/// a preview renders what it understands instead of failing.
+fn import(path: &Path) -> Result<Import, ModelError> {
+    let file = BufReader::new(File::open(path)?);
+    let ::gltf::Gltf { document, blob } = ::gltf::Gltf::from_reader_without_validation(file)?;
+    let mut root = document.into_json();
+    root.extensions_required.clear();
+    let doc = ::gltf::Document::from_json(root)?;
+    let base = path.parent().unwrap_or_else(|| Path::new("./"));
+    let buffers = ::gltf::import_buffers(&doc, Some(base), blob)?;
+    let images = ::gltf::import_images(&doc, Some(base), &buffers)?;
+    Ok((doc, buffers, images))
+}
+
 pub(super) fn load_gltf(path: &Path) -> Result<Scene, ModelError> {
-    let (doc, buffers, images) = ::gltf::import(path)?;
+    let (doc, buffers, images) = import(path)?;
 
     let mut textures = Vec::new();
     let image_to_texture: Vec<Option<usize>> = images
@@ -64,18 +87,24 @@ pub(super) fn load_gltf(path: &Path) -> Result<Scene, ModelError> {
             scene.camera = node.camera().and_then(|c| camera_at(&c, &world));
         }
         if let Some(mesh) = node.mesh() {
-            for prim in mesh.primitives() {
-                if prim.mode() != ::gltf::mesh::Mode::Triangles {
-                    continue;
+            let worlds: Vec<Mat4> = match instance_transforms(&doc, &node, &buffers)? {
+                Some(instances) => instances.into_iter().map(|i| world * i).collect(),
+                None => vec![world],
+            };
+            for world in &worlds {
+                for prim in mesh.primitives() {
+                    if prim.mode() != ::gltf::mesh::Mode::Triangles {
+                        continue;
+                    }
+                    let material = match prim.material().index() {
+                        Some(i) => i,
+                        None => *default_material.get_or_insert_with(|| {
+                            materials.push(Material { base_color: DEFAULT_COLOR, texture: None });
+                            materials.len() - 1
+                        }),
+                    };
+                    append_primitive(&mut scene, &prim, &buffers, world, material)?;
                 }
-                let material = match prim.material().index() {
-                    Some(i) => i,
-                    None => *default_material.get_or_insert_with(|| {
-                        materials.push(Material { base_color: DEFAULT_COLOR, texture: None });
-                        materials.len() - 1
-                    }),
-                };
-                append_primitive(&mut scene, &prim, &buffers, &world, material)?;
             }
         }
         let children: Vec<_> = node.children().collect();
@@ -85,6 +114,91 @@ pub(super) fn load_gltf(path: &Path) -> Result<Scene, ModelError> {
     scene.materials = materials;
     scene.fill_missing_normals();
     Ok(scene)
+}
+
+/// Per-instance matrices of an `EXT_mesh_gpu_instancing` node, in the node's local space.
+fn instance_transforms(
+    doc: &::gltf::Document,
+    node: &::gltf::Node,
+    buffers: &[::gltf::buffer::Data],
+) -> Result<Option<Vec<Mat4>>, ModelError> {
+    let Some(ext) = node.extension_value(INSTANCING) else { return Ok(None) };
+    let attribute = |name: &str| ext["attributes"][name].as_u64().map(|i| i as usize);
+    let translations = attribute("TRANSLATION").map(|i| read_vec3(doc, buffers, i)).transpose()?;
+    let rotations = attribute("ROTATION").map(|i| read_vec4(doc, buffers, i)).transpose()?;
+    let scales = attribute("SCALE").map(|i| read_vec3(doc, buffers, i)).transpose()?;
+
+    let counts = [
+        translations.as_ref().map(Vec::len),
+        rotations.as_ref().map(Vec::len),
+        scales.as_ref().map(Vec::len),
+    ];
+    let mut present = counts.iter().flatten().copied();
+    let Some(count) = present.next() else { return Ok(None) };
+    if present.any(|c| c != count) {
+        return Err(ModelError::Parse("instancing attributes differ in length".into()));
+    }
+    let vec3 = |v: &Option<Vec<[f32; 3]>>, i: usize, default: Vec3| {
+        v.as_ref().map_or(default, |v| Vec3::from(v[i]))
+    };
+    Ok(Some(
+        (0..count)
+            .map(|i| {
+                let rotation = rotations.as_ref().map_or(Quat::IDENTITY, |r| Quat::from_array(r[i]).normalize());
+                let (scale, translation) = (vec3(&scales, i, Vec3::ONE), vec3(&translations, i, Vec3::ZERO));
+                Mat4::from_scale_rotation_translation(scale, rotation, translation)
+            })
+            .collect(),
+    ))
+}
+
+fn instancing_accessor<'a>(
+    doc: &'a ::gltf::Document,
+    index: usize,
+    components: usize,
+) -> Result<::gltf::Accessor<'a>, ModelError> {
+    let accessor = doc.accessors().nth(index);
+    accessor
+        .filter(|a| a.dimensions().multiplicity() == components && a.count() <= MAX_INSTANCE_COST)
+        .ok_or_else(|| ModelError::Parse("invalid instancing accessor".into()))
+}
+
+fn buffer_bytes<'s>(buffers: &'s [::gltf::buffer::Data]) -> impl Fn(::gltf::Buffer) -> Option<&'s [u8]> + Clone {
+    |b| buffers.get(b.index()).map(|d| &d.0[..])
+}
+
+fn read_vec3(
+    doc: &::gltf::Document,
+    buffers: &[::gltf::buffer::Data],
+    index: usize,
+) -> Result<Vec<[f32; 3]>, ModelError> {
+    let accessor = instancing_accessor(doc, index, 3)?;
+    let values = (accessor.data_type() == ::gltf::accessor::DataType::F32)
+        .then(|| ::gltf::accessor::Iter::<[f32; 3]>::new(accessor, buffer_bytes(buffers)))
+        .flatten();
+    values
+        .map(Iterator::collect)
+        .ok_or_else(|| ModelError::Parse("instancing translation and scale must be float".into()))
+}
+
+/// Rotations may also be stored as normalized 8 or 16 bit integers.
+fn read_vec4(
+    doc: &::gltf::Document,
+    buffers: &[::gltf::buffer::Data],
+    index: usize,
+) -> Result<Vec<[f32; 4]>, ModelError> {
+    use ::gltf::accessor::{DataType, Iter};
+    let accessor = instancing_accessor(doc, index, 4)?;
+    let data = buffer_bytes(buffers);
+    let values = match accessor.data_type() {
+        DataType::F32 => Iter::<[f32; 4]>::new(accessor, data).map(Iterator::collect),
+        DataType::I8 => Iter::<[i8; 4]>::new(accessor, data)
+            .map(|it| it.map(|v| v.map(|c| (f32::from(c) / 127.0).max(-1.0))).collect()),
+        DataType::I16 => Iter::<[i16; 4]>::new(accessor, data)
+            .map(|it| it.map(|v| v.map(|c| (f32::from(c) / 32767.0).max(-1.0))).collect()),
+        _ => None,
+    };
+    values.ok_or_else(|| ModelError::Parse("unsupported instancing rotation format".into()))
 }
 
 /// Nodes of the default scene; without any scene, the nodes that are nobody's child.
@@ -121,6 +235,9 @@ fn append_primitive(
     let reader = prim.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
     let Some(positions) = reader.read_positions() else { return Ok(()) };
     let positions: Vec<[f32; 3]> = positions.collect();
+    if scene.vertices.len().saturating_add(positions.len()) > MAX_INSTANCE_COST {
+        return Err(ModelError::Parse("model expands to too much geometry".into()));
+    }
     let mut normals = reader.read_normals().map(|n| n.collect::<Vec<_>>()).unwrap_or_default();
     let mut uvs = reader
         .read_tex_coords(0)
@@ -309,6 +426,64 @@ mod tests {
             json.remove("scene");
         });
         assert_eq!(load(&p).unwrap().triangle_count(), 12);
+    }
+
+    /// Adds an `EXT_mesh_gpu_instancing` node extension (and the requirement) to cube.glb.
+    fn instanced_glb(dir: &std::path::Path, translations: &[[f32; 3]]) -> std::path::PathBuf {
+        patched_glb(dir, |json, bin| {
+            let start = bin.len();
+            for c in translations.iter().flatten() {
+                bin.extend(c.to_le_bytes());
+            }
+            let view = json["bufferViews"].as_array().unwrap().len();
+            json["bufferViews"].as_array_mut().unwrap().push(serde_json::json!(
+                {"buffer": 0, "byteOffset": start, "byteLength": bin.len() - start}
+            ));
+            let accessor = json["accessors"].as_array().unwrap().len();
+            json["accessors"].as_array_mut().unwrap().push(serde_json::json!(
+                {"bufferView": view, "componentType": 5126, "count": translations.len(), "type": "VEC3"}
+            ));
+            json["buffers"][0]["byteLength"] = serde_json::json!(bin.len());
+            json["extensionsRequired"] = serde_json::json!(["EXT_mesh_gpu_instancing"]);
+            for node in json["nodes"].as_array_mut().unwrap() {
+                if node.get("mesh").is_some() {
+                    node["extensions"] = serde_json::json!(
+                        {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": accessor}}}
+                    );
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn gpu_instancing_draws_one_copy_per_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = instanced_glb(dir.path(), &[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 20.0, 0.0]]);
+        let s = load(&p).unwrap();
+        assert_eq!(s.triangle_count(), 36);
+        let per_copy = s.vertices.len() / 3;
+        let center = |k: usize| {
+            let copy = &s.vertices[k * per_copy..(k + 1) * per_copy];
+            copy.iter().map(|v| Vec3::from(v.position)).sum::<Vec3>() / per_copy as f32
+        };
+        // Distances are scale-agnostic: the node may carry its own transform.
+        let (near, far) = ((center(1) - center(0)).length(), (center(2) - center(0)).length());
+        assert!(near > 1.0 && (far / near - 2.0).abs() < 1e-3, "{near} {far}");
+    }
+
+    #[test]
+    fn instancing_accessor_out_of_range_is_parse_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = patched_glb(dir.path(), |json, _| {
+            for node in json["nodes"].as_array_mut().unwrap() {
+                if node.get("mesh").is_some() {
+                    node["extensions"] = serde_json::json!(
+                        {"EXT_mesh_gpu_instancing": {"attributes": {"TRANSLATION": 999}}}
+                    );
+                }
+            }
+        });
+        assert!(matches!(load(&p), Err(ModelError::Parse(_))));
     }
 
     #[test]

@@ -36,9 +36,15 @@ Décisions issues d'un grilling en trois rounds (2026-10-29).
 
 ## 3. Formats
 
-PNG, JPEG, WebP, BMP, GIF (première frame seulement), TIFF, EXR, HDR.
+PNG, JPEG, WebP, BMP, GIF (première frame seulement), TIFF, EXR, HDR, SVG, PSD,
+HEIC, HEIF, AVIF.
 Modèles 3D : GLB, glTF, OBJ, STL, 3MF, `.blend` (§15).
 
+- Une image est décodée d'après son contenu, pas son extension (un WebP nommé
+  `.png` s'affiche).
+- SVG : rendu avec un grand côté ramené entre 1024 et 2048 px. PSD : image
+  composite. HEIC, HEIF, AVIF : codecs Windows ; s'il en manque un, l'erreur
+  nomme l'extension à installer depuis le Microsoft Store.
 - EXR / HDR : tone-mapping **ACES** fixe, exposition 0, sortie sRGB. Aucun
   réglage dans l'interface.
 - EXR multicouche (Blender) ou multi-part : on affiche les canaux `R,G,B[,A]`
