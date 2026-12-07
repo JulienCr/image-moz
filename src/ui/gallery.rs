@@ -141,6 +141,8 @@ pub struct Output {
     pub hovered: Option<PathBuf>,
     pub clicked: Option<TileClick>,
     pub double_clicked: Option<usize>,
+    /// A tile began being dragged with the main button.
+    pub drag_started: Option<usize>,
     pub right_clicked: Option<usize>,
     pub reveal: Option<usize>,
     /// A collapse toggle changed `config.folders`.
@@ -1065,7 +1067,7 @@ impl Gallery {
                 first = Some((rel.min.y, rel.min.x, id));
             }
 
-            let response = ui.interact(rect, Id::new(("tile", id)), Sense::click());
+            let response = ui.interact(rect, Id::new(("tile", id)), Sense::click_and_drag());
             let texture = view.thumbs.textures.get(key).map(|t| (t.id(), t.size_vec2()));
             let placeholder = match entry {
                 Some(e) if e.error => Placeholder::Unreadable,
@@ -1096,6 +1098,9 @@ impl Gallery {
                 out.double_clicked = Some(id);
             } else if response.clicked() {
                 out.clicked = Some(TileClick { id, modifiers: ui.input(|i| i.modifiers) });
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                out.drag_started = Some(id);
             }
             if response.secondary_clicked() {
                 out.right_clicked = Some(id);

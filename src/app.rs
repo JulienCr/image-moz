@@ -30,10 +30,13 @@ use crate::ui::status::{self, StatusInfo};
 use crate::ui::tabbar::{self, DragView};
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::toolbar;
+use crate::viewer::{Viewer, ViewerFile};
 use crate::windows::{Change, Placement, ROOT, Step, WindowId, WindowPlan, Windows, session_plan};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const SIZE_STEP: f32 = 16.0;
+/// How long after a drag out its own files, dropped back on us, are ignored.
+const OWN_DROP_FOR: Duration = Duration::from_secs(1);
 const TOAST_DURATION: Duration = Duration::from_secs(2);
 const APP_NAME: &str = "Image Moz";
 const DEFAULT_SIZE: (f32, f32) = (1200.0, 800.0);
@@ -78,6 +81,7 @@ enum KeyAction {
     CopyPaths,
     Pin,
     Open,
+    OpenWindow,
 }
 
 enum PreviewAction {
@@ -87,6 +91,7 @@ enum PreviewAction {
     ToggleUp,
     CopyFiles,
     CopyPaths,
+    Detach,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +139,10 @@ pub struct ImageMozApp {
     /// The window whose UI is being built; every per-window method acts on it.
     cur: WindowId,
     drag: Option<TabDrag>,
+    /// Files to drag out of a window once its frame is built.
+    drag_out: Option<(WindowId, Vec<PathBuf>)>,
+    /// What was dragged out last, and when that drag ended.
+    dragged_out: Option<(Vec<PathBuf>, Instant)>,
     icon: Option<Arc<IconData>>,
     /// Pixels per point a new window starts with, used to turn stored pixels into points.
     scale: f32,
@@ -315,6 +324,8 @@ impl ImageMozApp {
             windows,
             cur: ROOT,
             drag: None,
+            drag_out: None,
+            dragged_out: None,
             icon,
             scale,
             root_scale: scale,
@@ -333,7 +344,7 @@ impl ImageMozApp {
             model_renderer,
         };
         if let Some(target) = cli {
-            let dest = app.windows.last_active();
+            let dest = app.grid_destination();
             app.open_target(ctx, target, dest);
         }
         app
@@ -372,12 +383,21 @@ impl ImageMozApp {
             self.config.session = session;
             self.touch_config();
         }
+        // With only viewers left the stored session is the parked one, whose tab names must survive too.
+        if self.windows.grid_window().is_none() {
+            return;
+        }
         let names: BTreeMap<String, String> =
             self.windows.iter().flat_map(|w| w.state.scratchpad_tab_names()).collect();
         if self.config.scratchpad_tabs != names {
             self.config.scratchpad_tabs = names;
             self.touch_config();
         }
+    }
+
+    /// The tab window used last, created when only viewers are left.
+    fn grid_destination(&mut self) -> WindowId {
+        self.windows.grid_window().unwrap_or_else(|| self.windows.add(WindowState::default(), None))
     }
 
     /// Opens the folder in a new tab of `dest`, or shows the one that already has it in any window.
@@ -496,10 +516,12 @@ impl ImageMozApp {
         let forwarded = self.instance.as_ref().map(Primary::try_iter).unwrap_or_default();
         for path in forwarded {
             log::debug!("forwarded from another launch: {path:?}");
-            let dest = self.windows.last_active();
             let shown = match path.as_deref().and_then(OpenTarget::from_path) {
-                Some(target) => self.open_target(ctx, target, dest),
-                None => dest,
+                Some(target) => {
+                    let dest = self.grid_destination();
+                    self.open_target(ctx, target, dest)
+                }
+                None => self.windows.last_active(),
             };
             self.raise(ctx, shown);
         }
@@ -672,6 +694,17 @@ impl ImageMozApp {
         }
     }
 
+    fn run_drag_out(&mut self, ctx: &Context) {
+        let Some((window, files)) = self.drag_out.take() else { return };
+        let hwnd = self.windows.get(window).and_then(|w| w.hwnd).or_else(platform::foreground_own_window);
+        let Some(hwnd) = hwnd.filter(|_| platform::primary_button_down()) else { return };
+        if let Err(e) = platform::drag_files(hwnd, &files) {
+            self.notify(ctx, window, format!("Glisser impossible : {e}"));
+        }
+        self.dragged_out = Some((files, Instant::now()));
+        ctx.request_repaint();
+    }
+
     fn begin_frame(&mut self, ctx: &Context) {
         self.closing.clear();
         for window in self.windows.iter_mut() {
@@ -685,6 +718,7 @@ impl ImageMozApp {
 
     fn end_frame(&mut self, ctx: &Context) {
         self.update_drag(ctx);
+        self.run_drag_out(ctx);
         let mut changes = Vec::new();
         for id in std::mem::take(&mut self.closing) {
             changes.extend(self.windows.close_window(id).unwrap_or_default());
@@ -726,6 +760,10 @@ impl ImageMozApp {
     fn handle_input(&mut self, ctx: &Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for path in dropped {
+            let own = self.dragged_out.as_ref().is_some_and(|(files, at)| at.elapsed() < OWN_DROP_FOR && files.contains(&path));
+            if own {
+                continue;
+            }
             self.open_path(ctx, &path);
         }
 
@@ -815,6 +853,10 @@ impl ImageMozApp {
         let action = ctx.input_mut(|i| {
             let m = i.modifiers;
             if m.command {
+                let fresh_space = fresh_press(i, Key::Space);
+                if !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
+                    return Some(KeyAction::OpenWindow);
+                }
                 // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
                 let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
                 if m.shift || !copy {
@@ -851,6 +893,7 @@ impl ImageMozApp {
             Some(KeyAction::CopyFiles) => self.copy_files(ctx),
             Some(KeyAction::CopyPaths) => self.copy_paths(ctx),
             Some(KeyAction::Pin) => self.toggle_focus_pin(),
+            Some(KeyAction::OpenWindow) => self.open_viewer(ctx),
             Some(KeyAction::Open) => {
                 if let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() {
                     tab.open_preview(ctx);
@@ -867,6 +910,10 @@ impl ImageMozApp {
         let action = ctx.input_mut(|i| {
             let m = i.modifiers;
             if m.command {
+                let fresh_space = fresh_press(i, Key::Space);
+                if !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
+                    return Some(PreviewAction::Detach);
+                }
                 let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
                 if m.shift || !copy {
                     return None;
@@ -896,6 +943,7 @@ impl ImageMozApp {
         match action {
             Some(PreviewAction::CopyFiles) => self.copy_files(ctx),
             Some(PreviewAction::CopyPaths) => self.copy_paths(ctx),
+            Some(PreviewAction::Detach) => self.open_viewer(ctx),
             Some(action) => {
                 let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() else { return };
                 match action {
@@ -914,10 +962,157 @@ impl ImageMozApp {
                             model.toggle_up();
                         }
                     }
-                    PreviewAction::CopyFiles | PreviewAction::CopyPaths => {}
+                    PreviewAction::CopyFiles | PreviewAction::CopyPaths | PreviewAction::Detach => {}
                 }
             }
             None => {}
+        }
+    }
+
+    /// Opens the focused or previewed file of the current tab in a window of its own.
+    fn open_viewer(&mut self, ctx: &Context) {
+        let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() else { return };
+        let Some(index) = tab.preview.as_ref().map(|p| p.index).or_else(|| tab.focus_id()) else { return };
+        let files: Vec<ViewerFile> = tab
+            .gallery
+            .order()
+            .iter()
+            .map(|path| (absolute(path), tab.library.get(path).map_or_else(String::new, |e| e.rel_dir.clone())))
+            .collect();
+        let Some(viewer) = Viewer::open(ctx, files, index) else { return };
+        tab.preview = None;
+        let fitted = self.viewer_placement();
+        self.windows.add_viewer(viewer, fitted);
+        ctx.request_repaint();
+    }
+
+    /// The stored place of the viewer, cascaded off the viewers already there; `None` the first time.
+    fn viewer_placement(&self) -> Option<Fitted> {
+        let taken: Vec<WindowBounds> =
+            self.windows.iter().filter(|w| w.viewer.is_some()).filter_map(|w| w.bounds).collect();
+        let wanted = geometry::cascade(self.config.viewer_bounds?, &taken, self.scale);
+        Some(geometry::fit_to_monitors(wanted, &platform::monitor_work_areas(), self.scale))
+    }
+
+    /// Closes the current window; the last one takes the app with it.
+    fn close_current(&mut self, ctx: &Context) {
+        if self.windows.len() > 1 {
+            self.closing.push(self.cur);
+            ctx.request_repaint();
+        } else {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+        }
+    }
+
+    fn handle_viewer_keys(&mut self, ctx: &Context) {
+        let action = ctx.input_mut(|i| {
+            let m = i.modifiers;
+            if m.command {
+                let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+                if m.shift || !copy {
+                    return None;
+                }
+                return Some(if m.alt { PreviewAction::CopyPaths } else { PreviewAction::CopyFiles });
+            }
+            if m.any() {
+                return None;
+            }
+            let none = egui::Modifiers::NONE;
+            let fresh_space = fresh_press(i, Key::Space);
+            let space = i.consume_key(none, Key::Space) && fresh_space;
+            if i.consume_key(none, Key::Escape) || space {
+                Some(PreviewAction::Close)
+            } else if i.consume_key(none, Key::ArrowLeft) {
+                Some(PreviewAction::Step(-1))
+            } else if i.consume_key(none, Key::ArrowRight) {
+                Some(PreviewAction::Step(1))
+            } else if i.key_pressed(Key::Num0) {
+                Some(PreviewAction::Refit)
+            } else if i.key_pressed(Key::U) && fresh_press(i, Key::U) {
+                Some(PreviewAction::ToggleUp)
+            } else {
+                None
+            }
+        });
+        let Some(action) = action else { return };
+        match action {
+            PreviewAction::CopyFiles => self.copy_files(ctx),
+            PreviewAction::CopyPaths => self.copy_paths(ctx),
+            PreviewAction::Close => self.close_current(ctx),
+            action => {
+                let Some(viewer) = self.windows.get_mut(self.cur).and_then(|w| w.viewer.as_mut()) else { return };
+                match action {
+                    PreviewAction::Step(delta) => viewer.step(ctx, delta),
+                    PreviewAction::Refit => match &mut viewer.preview.model {
+                        Some(model) => model.reset(),
+                        None => viewer.preview.fitted = true,
+                    },
+                    PreviewAction::ToggleUp => {
+                        if let Some(model) = &mut viewer.preview.model {
+                            model.toggle_up();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// The whole UI of a viewer window: the preview, and a status line only while it has a message.
+    fn show_viewer(&mut self, ui: &mut egui::Ui, id: WindowId) {
+        let ctx = ui.ctx().clone();
+        self.handle_viewer_keys(&ctx);
+        self.remember_viewer_bounds(&ctx, id);
+        if let Some(toast) = self.toast.as_ref().filter(|t| t.window == id) {
+            let info = StatusInfo {
+                entry: None,
+                recursive: false,
+                total: 0,
+                matching: None,
+                selected: 0,
+                loading: false,
+                live: false,
+                message: Some(toast.text.as_str()),
+            };
+            egui::Panel::bottom(Id::new(("status", id)))
+                .frame(status::frame(&ctx))
+                .exact_size(status::HEIGHT)
+                .show(ui, |ui| status::show(ui, &info));
+        }
+        let gpu = self.render_state.as_ref().zip(self.model_renderer.as_ref());
+        let Some(window) = self.windows.get_mut(id) else { return };
+        let Some(viewer) = window.viewer.as_mut() else { return };
+        viewer.refresh(&ctx);
+        let title = format!("{} — {APP_NAME}", viewer.name());
+        if id == ROOT && window.title != title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+        }
+        window.title = title;
+        let info = viewer_info(viewer);
+        let frame = Frame::NONE.fill(theme::palette(&ctx).preview_bg);
+        let nav = egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| {
+                viewer.preview.poll(&ctx);
+                preview_view::show(ui, &mut viewer.preview, None, gpu, &info)
+            })
+            .inner;
+        match nav {
+            Some(preview_view::Nav::Close) => self.close_current(&ctx),
+            Some(preview_view::Nav::Step(delta)) => viewer.step(&ctx, delta),
+            Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, vec![absolute(&viewer.preview.path)])),
+            None => {}
+        }
+    }
+
+    fn remember_viewer_bounds(&mut self, ctx: &Context, id: WindowId) {
+        if ctx.input(|i| i.viewport().focused) != Some(true) {
+            return;
+        }
+        let Some(window) = self.windows.get(id).filter(|w| w.placement.is_none()) else { return };
+        if window.bounds.is_some() && window.bounds != self.config.viewer_bounds {
+            self.config.viewer_bounds = window.bounds;
+            self.touch_config();
         }
     }
 
@@ -943,12 +1138,16 @@ impl ImageMozApp {
     }
 
     fn copy_files(&mut self, ctx: &Context) {
-        let Some(tab) = self.windows.state(self.cur).active_tab() else { return };
-        let files = tab.selected_paths();
+        let viewer = self.windows.get(self.cur).and_then(|w| w.viewer.as_ref());
+        let tab = self.windows.state(self.cur).active_tab();
+        let files = match viewer {
+            Some(viewer) => vec![absolute(&viewer.preview.path)],
+            None => tab.map(Tab::selected_paths).unwrap_or_default(),
+        };
         if files.is_empty() {
             return;
         }
-        let focus = match &tab.preview {
+        let focus = match viewer.map(|v| &v.preview).or_else(|| tab?.preview.as_ref()) {
             Some(preview) => {
                 let bitmap = match &preview.model {
                     Some(model) => model.snapshot(),
@@ -960,7 +1159,7 @@ impl ImageMozApp {
                 }
                 Some(preview.path.clone())
             }
-            None => tab.focus_id().map(|i| tab.gallery.order()[i].clone()),
+            None => tab.and_then(|tab| tab.focus_id().map(|i| tab.gallery.order()[i].clone())),
         };
         let Some(focus) = focus else {
             self.finish_copy(ctx, self.cur, files, None);
@@ -999,7 +1198,10 @@ impl ImageMozApp {
     }
 
     fn copy_paths(&mut self, ctx: &Context) {
-        let paths = self.windows.state(self.cur).active_tab().map(Tab::selected_paths).unwrap_or_default();
+        let paths = match self.windows.get(self.cur).and_then(|w| w.viewer.as_ref()) {
+            Some(viewer) => vec![absolute(&viewer.preview.path)],
+            None => self.windows.state(self.cur).active_tab().map(Tab::selected_paths).unwrap_or_default(),
+        };
         if paths.is_empty() {
             return;
         }
@@ -1100,6 +1302,9 @@ impl ImageMozApp {
         tab.remap_selection(ui.ctx());
         tab.resolve_pending_select(ui.ctx());
         apply_tile_events(tab, &out);
+        if out.drag_started.is_some() {
+            self.drag_out = Some((self.cur, tab.selected_paths()));
+        }
         if out.config_changed {
             self.config_dirty = true;
         }
@@ -1120,7 +1325,29 @@ fn preview_info(tab: &Tab) -> Option<preview_view::Info> {
         rel_dir: entry.rel_dir.clone(),
         triangles: entry.triangles,
         position: (preview.index + 1, tab.gallery.order().len()),
+        detached: false,
     })
+}
+
+fn viewer_info(viewer: &Viewer) -> preview_view::Info {
+    let entry = viewer.entry.clone().map(|mut entry| {
+        entry.dims = viewer.preview.display_size.map(|s| (s.x as u32, s.y as u32));
+        entry.triangles = viewer.preview.model.as_ref().map(|m| m.triangle_count());
+        entry
+    });
+    let entry = entry.as_ref();
+    preview_view::Info {
+        name: viewer.name(),
+        meta: entry.map_or_else(String::new, |e| {
+            let parts = [status::dims_text(e), status::format_size(e.size)];
+            parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+        }),
+        dates: entry.map_or_else(String::new, status::dates_text),
+        rel_dir: entry.map_or_else(String::new, |e| e.rel_dir.clone()),
+        triangles: entry.and_then(|e| e.triangles),
+        position: (viewer.preview.index + 1, viewer.len()),
+        detached: true,
+    }
 }
 
 fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
@@ -1132,6 +1359,11 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
         } else {
             tab.selection.click(c.id);
         }
+    }
+    if let Some(id) = out.drag_started
+        && !tab.selection.contains(id)
+    {
+        tab.selection.click(id);
     }
     if let Some(id) = out.double_clicked {
         tab.selection.click(id);
@@ -1208,11 +1440,18 @@ impl ImageMozApp {
         self.cur = id;
         let ctx = ui.ctx().clone();
         let screen = self.observe_window(&ctx, id);
-        self.handle_input(&ctx);
-        self.sync_title(&ctx, id);
+        let viewing = self.windows.get(id).is_some_and(|w| w.viewer.is_some());
+        if !viewing {
+            self.handle_input(&ctx);
+        }
         if self.native_theme.insert(id, self.config.theme) != Some(self.config.theme) {
             theme::sync_native(&ctx, ctx.viewport_id(), self.config.theme);
         }
+        if viewing {
+            self.show_viewer(ui, id);
+            return;
+        }
+        self.sync_title(&ctx, id);
         if let Some(tab) = self.windows.state_mut(id).active_tab_mut() {
             tab.sync_preview();
         }
@@ -1325,6 +1564,7 @@ impl ImageMozApp {
                 match nav {
                     Some(preview_view::Nav::Close) => tab.preview = None,
                     Some(preview_view::Nav::Step(delta)) => tab.step_preview(&ctx, delta),
+                    Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, tab.selected_paths())),
                     None => {}
                 }
             }
@@ -1404,7 +1644,10 @@ impl ImageMozApp {
 
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
         let Some(window) = self.windows.get(id) else { return };
-        let title = window_title_of(&window.state);
+        let title = match &window.viewer {
+            Some(viewer) => format!("{} — {APP_NAME}", viewer.name()),
+            None => window_title_of(&window.state),
+        };
         let builder = window_builder(title, window.initial, self.scale, self.icon.clone());
         ctx.show_viewport_immediate(viewport_id(id), builder, |ui, _class| self.show_window(ui, id));
     }

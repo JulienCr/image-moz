@@ -91,6 +91,8 @@ pub struct PreviewState {
     /// Refit to the viewport every frame until the user zooms or pans.
     pub fitted: bool,
     pub error: Option<String>,
+    /// The file vanished under a detached viewer.
+    pub deleted: bool,
     /// `Context` time of the last pointer movement; drives the help pill.
     pub pointer_moved_at: f64,
     /// Size the transform is computed against: the original dims once known.
@@ -118,6 +120,7 @@ impl PreviewState {
             transform: None,
             fitted: true,
             error: None,
+            deleted: false,
             pointer_moved_at: ctx.input(|i| i.time),
             display_size: None,
             decoded: None,
@@ -137,9 +140,22 @@ impl PreviewState {
         self.model = None;
         self.decoded = None;
         self.error = None;
+        self.deleted = false;
         self.transform = None;
         self.fitted = true;
         self.display_size = size_hint;
+        self.submit(ctx);
+    }
+
+    /// Decodes the same file again, keeping what is on screen until the new decode arrives.
+    pub fn reload(&mut self, ctx: &Context) {
+        self.error = None;
+        self.deleted = false;
+        self.submit(ctx);
+    }
+
+    fn submit(&mut self, ctx: &Context) {
+        let path = self.path.clone();
         self.generation += 1;
         let max_side = ctx.input(|i| i.max_texture_side).max(1);
         self.worker.submit(Request { generation: self.generation, path, max_side });

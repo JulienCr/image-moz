@@ -113,7 +113,7 @@ fn rel_dir_of(root: &Path, path: &Path) -> Option<String> {
     Some(parts.join("/"))
 }
 
-fn make_entry(path: &Path, rel_dir: String) -> Option<Entry> {
+pub(crate) fn make_entry(path: &Path, rel_dir: String) -> Option<Entry> {
     let meta = path.metadata().ok()?;
     if !meta.is_file() {
         return None;

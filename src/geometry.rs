@@ -89,6 +89,8 @@ pub struct Fitted {
     pub size: (u32, u32),
 }
 
+const CASCADE_PX: i32 = 32;
+
 fn scaled(px: i32, scale: f32) -> i32 {
     (px as f32 * scale).round() as i32
 }
@@ -141,8 +143,33 @@ pub fn detach_bounds(cursor_px: (i32, i32), inner_px: (u32, u32), scale: f32) ->
     }
 }
 
+/// `wanted`, shifted down and right until its corner is not on one of `taken`.
+pub fn cascade(wanted: WindowBounds, taken: &[WindowBounds], scale: f32) -> WindowBounds {
+    let step = scaled(CASCADE_PX, scale);
+    let mut at = wanted;
+    for _ in 0..taken.len() {
+        if !taken.iter().any(|t| (t.x - at.x).abs() < step / 2 && (t.y - at.y).abs() < step / 2) {
+            break;
+        }
+        at.x += step;
+        at.y += step;
+    }
+    at
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_viewer_opening_on_another_is_offset_from_it() {
+        let wanted = super::WindowBounds { x: 100, y: 100, width: 800, height: 600 };
+        let first = super::cascade(wanted, &[], 1.0);
+        assert_eq!(first, wanted);
+        let second = super::cascade(wanted, &[first], 1.0);
+        assert_eq!((second.x, second.y), (132, 132));
+        let third = super::cascade(wanted, &[second, first], 1.0);
+        assert_eq!((third.x, third.y), (164, 164));
+    }
+
     use eframe::egui::{pos2, vec2};
 
     use super::*;
