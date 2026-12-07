@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::config::{self, Session, WindowBounds, WindowSession};
 use crate::geometry::{BarGeometry, Fitted};
 use crate::tab::{WindowState, restore_plan};
+use crate::viewer::Viewer;
 
 pub type WindowId = u64;
 
@@ -59,6 +60,8 @@ pub enum Step {
 pub struct AppWindow {
     pub id: WindowId,
     pub state: WindowState,
+    /// Set on a detached viewer window, which has no tabs.
+    pub viewer: Option<Viewer>,
     /// Where a secondary viewport opens; ignored once it exists.
     pub initial: Option<Fitted>,
     /// Last known outer position and inner size, kept while the window is minimized.
@@ -75,7 +78,7 @@ pub struct AppWindow {
 
 impl AppWindow {
     fn new(id: WindowId, state: WindowState) -> Self {
-        Self { id, state, initial: None, bounds: None, hwnd: None, geometry: None, placement: None, logged_tabs: String::new(), title: String::new() }
+        Self { id, state, viewer: None, initial: None, bounds: None, hwnd: None, geometry: None, placement: None, logged_tabs: String::new(), title: String::new() }
     }
 }
 
@@ -93,6 +96,10 @@ pub struct Windows {
     next_id: WindowId,
     /// Window ids in order of activation, most recent last.
     recent: Vec<WindowId>,
+    /// The session as it was when the last tab window closed while viewers stayed open.
+    parked: Option<Session>,
+    /// The root was closed by the user, so even a viewer may take its place.
+    root_closed: bool,
 }
 
 impl Default for Windows {
@@ -103,7 +110,7 @@ impl Default for Windows {
 
 impl Windows {
     pub fn new(root: WindowState) -> Self {
-        Self { list: vec![AppWindow::new(ROOT, root)], next_id: ROOT + 1, recent: vec![ROOT] }
+        Self { list: vec![AppWindow::new(ROOT, root)], next_id: ROOT + 1, recent: vec![ROOT], parked: None, root_closed: false }
     }
 
     pub fn len(&self) -> usize {
@@ -171,6 +178,21 @@ impl Windows {
         id
     }
 
+    pub fn add_viewer(&mut self, viewer: Viewer, initial: Option<Fitted>) -> WindowId {
+        let id = self.add(WindowState::default(), initial);
+        if let Some(window) = self.get_mut(id) {
+            window.viewer = Some(viewer);
+        }
+        id
+    }
+
+    /// The most recently touched window that holds tabs rather than a viewer.
+    pub fn grid_window(&self) -> Option<WindowId> {
+        let is_grid = |id: &WindowId| self.get(*id).is_some_and(|w| w.viewer.is_none());
+        let recent = self.recent.iter().rev().copied().find(is_grid);
+        recent.or_else(|| self.list.iter().find(|w| w.viewer.is_none()).map(|w| w.id))
+    }
+
     /// Window and index of the tab with this id.
     pub fn locate_tab(&self, tab_id: u64) -> Option<(WindowId, usize)> {
         self.list.iter().find_map(|w| Some((w.id, w.state.tabs.iter().position(|t| t.id == tab_id)?)))
@@ -225,29 +247,46 @@ impl Windows {
         if self.list.len() < 2 || self.get(id).is_none() {
             return None;
         }
+        let last_grid = self.list.iter().all(|w| (w.id == id) == w.viewer.is_none());
+        if last_grid {
+            self.parked = Some(self.session());
+        }
         if let Some(window) = self.get_mut(id) {
             window.state = WindowState::default();
+            window.viewer = None;
         }
+        self.root_closed |= id == ROOT;
         Some(self.settle())
     }
 
-    /// Drops windows left without tabs, and refills an empty root from the most recent other window.
+    /// Drops windows left with nothing to show, and refills an empty root from the most recent other window.
+    /// A viewer only moves into a root the user closed: a tab window emptied of its tabs stays.
     pub fn settle(&mut self) -> Vec<Change> {
         let mut changes = Vec::new();
-        let emptied: Vec<WindowId> =
-            self.list.iter().filter(|w| w.id != ROOT && w.state.tabs.is_empty()).map(|w| w.id).collect();
+        let emptied: Vec<WindowId> = self
+            .list
+            .iter()
+            .filter(|w| w.id != ROOT && w.viewer.is_none() && w.state.tabs.is_empty())
+            .map(|w| w.id)
+            .collect();
         for id in emptied {
             self.list.retain(|w| w.id != id);
             changes.push(Change::Closed(id));
         }
-        if self.list[0].state.tabs.is_empty() && self.list.len() > 1 {
-            let donor = self.recent.iter().rev().copied().find(|&id| id != ROOT && self.get(id).is_some());
-            let donor = donor.unwrap_or(self.list[1].id);
-            if let Some(at) = self.list.iter().position(|w| w.id == donor) {
+        let closed = std::mem::take(&mut self.root_closed);
+        if self.list[0].viewer.is_none() && self.list[0].state.tabs.is_empty() && self.list.len() > 1 {
+            let donor = self.grid_window().filter(|&id| id != ROOT).or_else(|| {
+                let recent = self.recent.iter().rev().copied().find(|&id| id != ROOT && self.get(id).is_some());
+                recent.or(Some(self.list[1].id)).filter(|_| closed)
+            });
+            if let Some(at) = donor.and_then(|donor| self.list.iter().position(|w| w.id == donor)) {
                 let donor = self.list.remove(at);
                 self.recent.retain(|&r| r != donor.id);
                 self.list[0].state = donor.state;
+                self.list[0].viewer = donor.viewer;
                 self.list[0].bounds = donor.bounds;
+                self.list[0].hwnd = None;
+                self.list[0].placement = None;
                 self.touch(ROOT);
                 changes.push(Change::Promoted(donor.bounds));
             }
@@ -256,11 +295,16 @@ impl Windows {
         changes
     }
 
+    /// Viewers are not stored; with only viewers left, the tab windows closed last are.
     pub fn session(&self) -> Session {
-        let active = self.last_active();
+        let active = self.grid_window();
+        let grids: Vec<&AppWindow> = self.list.iter().filter(|w| w.viewer.is_none()).collect();
+        if grids.is_empty() {
+            return self.parked.clone().unwrap_or_default();
+        }
         Session {
-            windows: self.list.iter().map(|w| WindowSession { bounds: w.bounds, ..w.state.session() }).collect(),
-            active_window: self.list.iter().position(|w| w.id == active).unwrap_or(0),
+            windows: grids.iter().map(|w| WindowSession { bounds: w.bounds, ..w.state.session() }).collect(),
+            active_window: grids.iter().position(|w| Some(w.id) == active).unwrap_or(0),
         }
     }
 }
@@ -337,6 +381,39 @@ mod tests {
         let mut windows = Windows::new(state_of(&d[..split]));
         let other = windows.add(state_of(&d[split..]), Some(placement()));
         (windows, other)
+    }
+
+    fn viewer(dir: &Path) -> Viewer {
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"x").unwrap();
+        Viewer::open(&Context::default(), vec![(file, String::new())], 0).unwrap()
+    }
+
+    #[test]
+    fn closing_the_grid_under_a_viewer_keeps_its_session_and_hands_it_the_root() {
+        let (_root, d) = dirs(1);
+        let mut windows = Windows::new(state_of(&d));
+        let before = windows.session();
+        let other = windows.add_viewer(viewer(&d[0]), Some(placement()));
+        assert_eq!(windows.session().windows.len(), 1);
+
+        let changes = windows.close_window(ROOT).unwrap();
+
+        assert!(matches!(changes[..], [Change::Promoted(_)]));
+        assert!(windows.get(ROOT).unwrap().viewer.is_some() && windows.get(other).is_none());
+        assert_eq!(windows.session().windows[0].tabs, before.windows[0].tabs);
+        assert_eq!(windows.grid_window(), None);
+    }
+
+    #[test]
+    fn a_grid_emptied_of_its_tabs_stays_open_beside_a_viewer() {
+        let (_root, d) = dirs(1);
+        let mut windows = Windows::new(state_of(&d));
+        windows.add_viewer(viewer(&d[0]), None);
+        windows.state_mut(ROOT).close(0);
+        assert!(windows.settle().is_empty());
+        assert!(windows.get(ROOT).unwrap().viewer.is_none());
+        assert_eq!((windows.len(), windows.grid_window()), (2, Some(ROOT)));
     }
 
     #[test]

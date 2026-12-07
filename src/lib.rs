@@ -16,5 +16,6 @@ pub mod selection;
 pub mod tab;
 pub mod thumbs;
 pub mod ui;
+pub mod viewer;
 pub mod watcher;
 pub mod windows;
