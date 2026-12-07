@@ -50,7 +50,11 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
 }
 
 pub fn decode(path: &Path) -> Result<RgbaImage, DecodeError> {
-    let options = usvg::Options { fontdb: system_fonts(), ..usvg::Options::default() };
+    let options = usvg::Options {
+        fontdb: system_fonts(),
+        resources_dir: path.parent().map(Path::to_path_buf),
+        ..usvg::Options::default()
+    };
     let tree = usvg::Tree::from_data(&read(path)?, &options).map_err(err)?;
     let (w, h) = target_size(tree.size().width(), tree.size().height());
     let mut pixmap = Pixmap::new(w, h).ok_or_else(|| err("empty canvas"))?;
@@ -67,6 +71,18 @@ pub fn decode(path: &Path) -> Result<RgbaImage, DecodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_images_are_found_next_to_the_svg() {
+        let dir = tempfile::tempdir().unwrap();
+        let red = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        red.save(dir.path().join("photo.png")).unwrap();
+        let svg = dir.path().join("a.svg");
+        let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><image href="photo.png" width="8" height="8"/></svg>"#;
+        std::fs::write(&svg, text).unwrap();
+        let out = decode(&svg).unwrap();
+        assert_eq!(out.get_pixel(out.width() / 2, out.height() / 2).0, [255, 0, 0, 255]);
+    }
 
     #[test]
     fn sizes_are_clamped_and_keep_aspect() {
