@@ -27,17 +27,23 @@ pub struct Info {
     pub name: String,
     /// "2048 × 1365 · 1,9 Mo".
     pub meta: String,
+    /// "modifié hier 09:10 · créé 12 nov. 2026 14:32".
+    pub dates: String,
     pub rel_dir: String,
     /// Fallback for a model whose scene is not loaded yet.
     pub triangles: Option<u32>,
     /// 1-based position in the gallery order, and the order's length.
     pub position: (usize, usize),
+    /// In a window of its own: leaving closes the window instead of returning to the gallery.
+    pub detached: bool,
 }
 
 /// What the chrome asks the tab to do.
 pub enum Nav {
     Close,
     Step(isize),
+    /// The file name in the banner is being dragged out.
+    DragFile,
 }
 
 /// Draws the preview in the remaining space; `thumb` stands in until the original is decoded.
@@ -66,6 +72,10 @@ fn paint_content(
     painter.rect_filled(rect, 0.0, theme::palette(ui.ctx()).preview_bg);
 
     let texture = state.image.as_ref().or(thumb);
+    if state.deleted {
+        painter.text(rect.center(), Align2::CENTER_CENTER, "Fichier supprimé", FontId::proportional(16.0), Color32::GRAY);
+        return;
+    }
     if let Some(message) = &state.error {
         let text = error_text(&state.path, message);
         painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::GRAY);

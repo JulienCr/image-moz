@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
-    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Id, Rect, Response, Sense, Ui, Vec2, pos2,
-    vec2,
+    Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Id, PointerButton, Rect, Response, Sense,
+    Ui, Vec2, pos2, vec2,
 };
 
 use super::preview_view::{Info, NOTCH_FACTOR, Nav};
@@ -185,7 +185,7 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
     let back = {
         let parts = [
             galley(ui, icons::CARET_LEFT, theme::icon_font(14.0), TEXT),
-            galley(ui, "Galerie", medium(13.0), TEXT),
+            galley(ui, if info.detached { "Fermer" } else { "Galerie" }, medium(13.0), TEXT),
             galley(ui, "Échap", mono(11.5), HINT),
         ];
         let width = 6.0 + parts.iter().map(|g| g.size().x).sum::<f32>() + 6.0 * 2.0 + 10.0;
@@ -201,16 +201,23 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
 
     let name = fit_text(ui, &info.name, semibold(13.0), STRONG, max_x - x);
     let name_width = name.size().x;
+    let handle = Rect::from_min_size(pos2(x, cy - 14.0), vec2(name_width, 28.0));
+    let handle = ui.interact(handle, Id::new(("preview-chrome", "name")), Sense::click_and_drag());
+    if handle.drag_started_by(PointerButton::Primary) {
+        nav = Some(Nav::DragFile);
+    }
+    handle.on_hover_cursor(CursorIcon::Grab).on_hover_text("Glisser pour copier le fichier ailleurs");
     ui.painter().galley(pos2(x, cy - name.size().y / 2.0), name, Color32::PLACEHOLDER);
     x += name_width + GAP;
 
-    let details = if layout.is_model {
+    let main = if layout.is_model {
         let tri = state.model.as_ref().map(|m| m.triangle_count()).or(info.triangles);
         let tri = tri.map_or_else(|| "? tri".to_owned(), |n| format!("{} tri", super::status::group_thousands(n)));
         format!("{tri} · {} / {}", info.position.0, info.position.1)
     } else {
         info.meta.clone()
     };
+    let details = format!("{main} · {}", info.dates);
     x = weak_text(ui, x, cy, &details, mono(12.0), weak, max_x);
     if !layout.is_model {
         weak_text(ui, x, cy, &info.rel_dir, FontId::proportional(12.5), weak, max_x);

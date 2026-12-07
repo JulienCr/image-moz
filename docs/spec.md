@@ -36,11 +36,21 @@ Décisions issues d'un grilling en trois rounds (2026-10-29).
 
 ## 3. Formats
 
-PNG, JPEG, WebP, BMP, GIF (première frame seulement), TIFF, EXR, HDR.
+PNG, JPEG, WebP, BMP, GIF (première frame seulement), TIFF, EXR, HDR, SVG, PSD,
+HEIC, HEIF, AVIF.
 Modèles 3D : GLB, glTF, OBJ, STL, 3MF, `.blend` (§15).
 
+- Une image est décodée d'après son contenu, pas son extension (un WebP nommé
+  `.png` s'affiche).
+- SVG : rendu avec un grand côté ramené entre 1024 et 2048 px. PSD : image
+  composite. HEIC, HEIF, AVIF : codecs Windows ; s'il en manque un, l'erreur
+  nomme l'extension à installer depuis le Microsoft Store.
 - EXR / HDR : tone-mapping **ACES** fixe, exposition 0, sortie sRGB. Aucun
   réglage dans l'interface.
+- EXR multicouche (Blender) ou multi-part : on affiche les canaux `R,G,B[,A]`
+  simples, sinon la passe `Composite.Combined`, sinon une passe `*.Combined`,
+  sinon la première couche ayant R, G, B, sinon un seul canal (`Y`, ou le
+  premier, p. ex. la profondeur) en niveaux de gris, avec le même tone-mapping.
 - Un fichier illisible ou partiellement écrit ne fait pas planter l'app : la
   tuile affiche un état d'erreur et est retentée au prochain événement de
   modification.
@@ -101,9 +111,27 @@ pouvant contenir des milliers d'images.
 
 ## 7. Infos affichées
 
-Rien sur les tuiles. Au survol : nom, dimensions, poids du fichier (et chemin
-relatif en mode récursif). Une barre d'état en bas affiche la même chose pour
-l'image survolée ou sélectionnée, plus le nombre d'images et la sélection.
+Rien sur les tuiles. Au survol : nom, dimensions, poids du fichier, dates de
+modification et de création (et chemin relatif en mode récursif). Une barre
+d'état en bas affiche la même chose pour l'image survolée ou sélectionnée, plus
+le nombre d'images et la sélection. La bannière de l'aperçu plein cadre reprend
+les deux dates.
+
+Les dates sont relatives quand elles sont récentes : `aujourd'hui 14:32`,
+`hier 09:10`, sinon `12 nov. 2026 14:32` (heure locale, jours calendaires).
+
+### Filtres
+
+Le champ de la barre d'outils filtre sur le nom. Une rangée de puces sous la
+barre d'outils ajoute des filtres rapides : « Aujourd'hui » (fichiers modifiés
+ou créés depuis 8 h ; la journée va de 8 h à 8 h) et un type par extension présente (`JPEG` compte comme
+`JPG`, `TIFF` comme `TIF`), à sélection multiple. Les types sélectionnés
+s'additionnent entre eux ; nom, « Aujourd'hui » et types se combinent en ET. Les
+nombres portent sur tout le dossier, pas sur le résultat du filtre. Les types
+sont masqués quand le dossier n'en contient qu'un. Les filtres sont propres à
+l'onglet et ne sont pas conservés. Le compteur de la barre d'état
+(`17 / 48 images (filtre)`) et l'état « Aucun fichier ne correspond » en tiennent
+compte.
 
 ## 8. Sélection et clavier
 
@@ -117,6 +145,8 @@ l'image survolée ou sélectionnée, plus le nombre d'images et la sélection.
 | `Ctrl+C` | copie **les fichiers** sélectionnés (format fichier, collable dans l'Explorateur) **et** le **bitmap** de l'image focus (collable dans Discord, Claude, etc.), sur le même presse-papier |
 | `Ctrl+Alt+C` | copie le ou les chemins absolus, un par ligne |
 | `Espace` | aperçu plein cadre |
+| `Ctrl+Espace` | visualiseur dans une fenêtre à part (§9) |
+| glisser une tuile | copie le fichier original (ou la sélection si la tuile en fait partie) vers une autre application |
 | `P` | épingle / désépingle |
 | `1` `2` `3` | grille / justified / bento |
 | `F5` | rescan |
@@ -132,6 +162,19 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 - Ajusté à la fenêtre à l'ouverture ; molette = zoom centré sur le curseur ;
   glisser = déplacement ; `0` = revenir à l'ajustement.
 - Ctrl+C / Ctrl+Alt+C fonctionnent aussi dans l'aperçu.
+- Glisser le nom du fichier, dans la bannière, copie le fichier vers une autre
+  application.
+
+### Visualiseur détaché
+
+- `Ctrl+Espace` (depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
+  fenêtre, indépendante, avec les commandes de l'aperçu ; `Échap` ou `Espace` la
+  ferme.
+- Ses flèches parcourent la liste de la grille telle qu'elle était à l'ouverture.
+  Un fichier réécrit est rechargé, un fichier supprimé est signalé puis sauté.
+- Elle s'ouvre là où était le dernier visualiseur utilisé, en cascade si la place
+  est prise. Elle reste ouverte quand la grille se ferme et n'est pas restaurée
+  au lancement.
 
 ## 10. Cache des miniatures
 
@@ -145,8 +188,8 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 ## 11. Configuration persistée
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
-onglet actif, position et taille des fenêtres), layout, taille, règle Bento, et
-par dossier : épingles, sections repliées, toggle récursif et tri.
+onglet actif, position et taille des fenêtres), layout, taille, règle Bento,
+position du visualiseur détaché (§9), réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
 onglet de la session si aucune session n'est enregistrée.
@@ -217,6 +260,11 @@ Décisions issues d'un grilling (2026-11-07).
   active**, qui passe au premier plan.
 
 ### Session
+
+L'onglet Scratchpads (§16) est restauré comme les autres. Un onglet ouvert depuis
+un scratchpad n'est rouvert que si son dossier existe encore ; pour un dossier WSL,
+seulement si la distribution tourne déjà (aucune distribution n'est démarrée, rien
+ne bloque le lancement). Sinon il est ignoré sans message.
 
 - Au lancement sans argument, toutes les fenêtres et tous les onglets de la
   dernière session sont restaurés, avec l'onglet actif, la position et la
@@ -304,6 +352,46 @@ réécriture du modèle : limite assumée.
 ### Livraison
 
 Une seule branche pour l'ensemble.
+
+## 16. Onglet Scratchpads
+
+Onglet intégré qui liste les dossiers scratchpad de Claude Code de la machine,
+reliés à leur session.
+
+- **Ouverture** : bouton de la barre d'outils ou `Ctrl+Maj+S`. Un seul onglet de
+  ce type : s'il existe déjà (dans n'importe quelle fenêtre), il est activé.
+  Il est enregistré dans la session et rouvert au lancement, avec une marque
+  Claude dans l'onglet ; sa liste se relit alors à son premier affichage.
+- **Sources** : Windows (`%TEMP%\claude`) et WSL (distributions en cours
+  d'exécution, via `\\wsl.localhost\<distro>\tmp\claude-*`). Sans WSL, seule la
+  partie Windows est listée, sans message. Les deux dispositions de dossier sont
+  lues : `s\<12 chiffres>\scratchpad` et `<hash ou slug>\<uuid de session>\scratchpad`.
+- **Lien avec la session** : `~/.claude/projects/<projet>/<uuid>.jsonl`. Pour
+  l'ancienne disposition, le dossier porte l'id de session. Pour la nouvelle,
+  l'id à 12 chiffres est cherché dans le début des fichiers jsonl (plus récents
+  d'abord). Le nom affiché est le titre manuel, sinon le titre automatique,
+  sinon le nom du projet (dernier segment du `cwd`) ; sans session, l'id du
+  dossier.
+- **Lignes** : triées par date de modification décroissante, avec la pastille
+  d'origine (Windows ou WSL). Clic : ouvre le dossier `scratchpad` dans un onglet
+  normal, en mode récursif, ou active l'onglet déjà ouvert. Cet onglet porte le
+  nom de la session (même résolution que la liste) et la marque Claude ; le
+  chemin complet reste affiché au survol. Le nom est mémorisé dans la config
+  (`scratchpad_tabs`), donc juste dès la restauration, puis mis à jour à chaque
+  lecture de la liste. Clic droit :
+  « Copier le chemin », « Ouvrir dans l'Explorateur ».
+- **Barre d'en-tête** : « Rafraîchir » (aussi `F5`) et menu « Avancé » : afficher
+  les scratchpads vides, afficher les dossiers sans session identifiée, source
+  (Windows et WSL, Windows seulement, WSL seulement). Ces trois réglages sont
+  mémorisés dans la config (`scratchpads`). Par défaut, les dossiers vides et
+  sans session sont masqués.
+- **Lecture** : à l'ouverture de l'onglet, au retour du focus sur la fenêtre et
+  sur « Rafraîchir ». Pas de surveillance continue. Tout se fait hors du fil de
+  l'interface (« Chargement… » le temps de la première lecture).
+- **Cache** : `scratchpad-index.json`, à côté de `config.json`. Par fichier jsonl,
+  il retient les ids de scratchpad trouvés, les titres et le `cwd`, et n'est
+  invalidé que si la date de modification ou la taille du fichier change. Seuls
+  les jsonl qui portent un scratchpad affiché sont lus en entier (ligne à ligne).
 
 ## Annexe — briques envisagées (à valider à l'implémentation)
 

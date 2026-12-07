@@ -8,7 +8,7 @@ use crate::blend::{self, BlendError};
 use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
-use crate::{photoshop, svg, wic};
+use crate::{openexr, photoshop, svg, wic};
 
 const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr", "svg", "psd", "heic",
@@ -35,6 +35,8 @@ pub enum DecodeError {
     Io(#[from] std::io::Error),
     #[error("image error: {0}")]
     Image(#[from] image::ImageError),
+    #[error("exr error: {0}")]
+    Exr(#[from] exr::error::Error),
     #[error("unsupported format")]
     Unsupported,
     #[error("model error: {0}")]
@@ -61,6 +63,16 @@ fn extension(path: &Path) -> Option<String> {
     path.extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase())
+}
+
+/// Upper-case type label with aliases merged (`jpeg` is `JPG`, `tiff` is `TIF`).
+pub fn type_label(path: &Path) -> Option<String> {
+    let ext = extension(path)?;
+    Some(match ext.as_str() {
+        "jpeg" => "JPG".to_owned(),
+        "tiff" => "TIF".to_owned(),
+        _ => ext.to_ascii_uppercase(),
+    })
 }
 
 pub fn kind(path: &Path) -> Option<MediaKind> {
@@ -105,7 +117,13 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
                 Source::Wic(codec) => wic::dimensions(path, codec),
                 Source::Svg => svg::dimensions(path),
                 Source::Raster if cgbi::is_cgbi(&head) => Ok(cgbi::dimensions(&head)?),
-                Source::Raster => Ok(sniffed_reader(path)?.into_dimensions()?),
+                Source::Raster => {
+                    let reader = sniffed_reader(path)?;
+                    match reader.format() {
+                        Some(ImageFormat::OpenExr) => Ok(openexr::dimensions(path)?),
+                        _ => Ok(reader.into_dimensions()?),
+                    }
+                }
             }
         }
     }
@@ -134,9 +152,11 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
                 Source::Raster if cgbi::is_cgbi(&head) => cgbi::decode(&std::fs::read(path)?)?,
                 Source::Raster => {
                     let reader = sniffed_reader(path)?;
-                    let hdr = matches!(reader.format(), Some(ImageFormat::OpenExr | ImageFormat::Hdr));
-                    let image = reader.decode()?;
-                    if hdr { tonemap(&image.to_rgba32f()) } else { image.to_rgba8() }
+                    match reader.format() {
+                        Some(ImageFormat::OpenExr) => openexr::decode(path)?,
+                        Some(ImageFormat::Hdr) => tonemap(&reader.decode()?.to_rgba32f()),
+                        _ => reader.decode()?.to_rgba8(),
+                    }
                 }
             }))
         }

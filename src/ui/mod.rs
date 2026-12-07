@@ -2,6 +2,7 @@ pub mod empty;
 pub mod gallery;
 pub mod preview_chrome;
 pub mod preview_view;
+pub mod scratchpads;
 pub mod status;
 pub mod tabbar;
 pub mod theme;

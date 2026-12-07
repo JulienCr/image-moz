@@ -315,6 +315,7 @@ pub mod icons {
     pub const ARROWS_DOWN_UP: &str = "\u{e098}";
     pub const MAGNIFYING_GLASS: &str = "\u{e30c}";
     pub const X: &str = "\u{e4f6}";
+    pub const CLOCK: &str = "\u{e19a}";
     pub const PLUS: &str = "\u{e3d4}";
     pub const PUSH_PIN: &str = "\u{e3e2}";
     pub const CUBE: &str = "\u{e1da}";
@@ -332,6 +333,7 @@ pub mod icons {
     pub const SUN: &str = "\u{e472}";
     pub const MOON: &str = "\u{e330}";
     pub const MONITOR: &str = "\u{e32e}";
+    pub const NOTE_PENCIL: &str = "\u{e34c}";
 }
 
 #[cfg(test)]
