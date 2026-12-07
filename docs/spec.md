@@ -41,6 +41,10 @@ Modèles 3D : GLB, glTF, OBJ, STL, 3MF, `.blend` (§15).
 
 - EXR / HDR : tone-mapping **ACES** fixe, exposition 0, sortie sRGB. Aucun
   réglage dans l'interface.
+- EXR multicouche (Blender) ou multi-part : on affiche les canaux `R,G,B[,A]`
+  simples, sinon la passe `Composite.Combined`, sinon une passe `*.Combined`,
+  sinon la première couche ayant R, G, B, sinon un seul canal (`Y`, ou le
+  premier, p. ex. la profondeur) en niveaux de gris, avec le même tone-mapping.
 - Un fichier illisible ou partiellement écrit ne fait pas planter l'app : la
   tuile affiche un état d'erreur et est retentée au prochain événement de
   modification.

@@ -10,6 +10,7 @@ crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 eframe = "0.35.0"
 env_logger = "0.11.11"
+exr = { version = "1.74.0", default-features = false }
 flate2 = "1.1.11"
 glam = "0.34.3"
 gltf = "1.4.1"
