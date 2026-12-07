@@ -34,6 +34,8 @@ pub struct Info {
     pub triangles: Option<u32>,
     /// 1-based position in the gallery order, and the order's length.
     pub position: (usize, usize),
+    /// In a window of its own: leaving closes the window instead of returning to the gallery.
+    pub detached: bool,
 }
 
 /// What the chrome asks the tab to do.
@@ -68,6 +70,10 @@ fn paint_content(
     painter.rect_filled(rect, 0.0, theme::palette(ui.ctx()).preview_bg);
 
     let texture = state.image.as_ref().or(thumb);
+    if state.deleted {
+        painter.text(rect.center(), Align2::CENTER_CENTER, "Fichier supprimé", FontId::proportional(16.0), Color32::GRAY);
+        return;
+    }
     if let Some(message) = &state.error {
         let text = error_text(&state.path, message);
         painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::GRAY);

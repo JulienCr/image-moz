@@ -63,6 +63,8 @@ pub struct Session {
 #[serde(default)]
 pub struct Config {
     pub session: Session,
+    /// Where the detached viewer used last was, which is where the next one opens.
+    pub viewer_bounds: Option<WindowBounds>,
     pub layout: LayoutKind,
     pub target_size: f32,
     pub bento_rule: BentoRule,
@@ -84,6 +86,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             session: Session::default(),
+            viewer_bounds: None,
             layout: LayoutKind::default(),
             target_size: DEFAULT_SIZE,
             bento_rule: BentoRule::default(),

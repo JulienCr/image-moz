@@ -185,7 +185,7 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
     let back = {
         let parts = [
             galley(ui, icons::CARET_LEFT, theme::icon_font(14.0), TEXT),
-            galley(ui, "Galerie", medium(13.0), TEXT),
+            galley(ui, if info.detached { "Fermer" } else { "Galerie" }, medium(13.0), TEXT),
             galley(ui, "Échap", mono(11.5), HINT),
         ];
         let width = 6.0 + parts.iter().map(|g| g.size().x).sum::<f32>() + 6.0 * 2.0 + 10.0;
