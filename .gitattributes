@@ -1,0 +1,2 @@
+installer/bin/moz text eol=lf
+installer/bin/moz.cmd text eol=crlf
