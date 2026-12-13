@@ -1,0 +1,4 @@
+#!/bin/sh
+dir=$(cd "$(dirname "$0")" && pwd)
+target=$(wslpath -w "$(realpath "${1:-.}")")
+"$dir/../image-moz.exe" "$target" >/dev/null 2>&1 &

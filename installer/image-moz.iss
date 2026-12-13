@@ -22,17 +22,21 @@ OutputBaseFilename=image-moz-setup-{#AppVersion}
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+ChangesEnvironment=yes
 
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Files]
 Source: "..\target\release\{#ExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "bin\moz.cmd"; DestDir: "{app}\bin"; Flags: ignoreversion
+Source: "bin\moz"; DestDir: "{app}\bin"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Image Moz"; Filename: "{app}\{#ExeName}"
 
 [Registry]
+Root: HKLM; Subkey: "SYSTEM\CurrentControlSet\Control\Session Manager\Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}\bin"; Check: NeedsAddPath(ExpandConstant('{app}\bin'))
 ; Only keys owned by Image Moz are created, each removed on uninstall.
 ; Default app and ProgIDs for images are never touched.
 Root: HKLM; Subkey: "Software\Classes\Directory\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
@@ -104,3 +108,38 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\ImageMo
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+
+[Code]
+function NeedsAddPath(Param: string): Boolean;
+var
+  OrigPath: string;
+begin
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE,
+    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+    'Path', OrigPath) then
+  begin
+    Result := True;
+    exit;
+  end;
+  Result := Pos(';' + Lowercase(Param) + ';', ';' + Lowercase(OrigPath) + ';') = 0;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  OrigPath, Entry, NewPath: string;
+  P: Integer;
+begin
+  if CurUninstallStep <> usUninstall then exit;
+  if not RegQueryStringValue(HKEY_LOCAL_MACHINE,
+    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+    'Path', OrigPath) then exit;
+  Entry := ExpandConstant('{app}\bin');
+  NewPath := ';' + OrigPath + ';';
+  P := Pos(';' + Lowercase(Entry) + ';', Lowercase(NewPath));
+  if P = 0 then exit;
+  Delete(NewPath, P, Length(Entry) + 1);
+  NewPath := Copy(NewPath, 2, Length(NewPath) - 2);
+  RegWriteExpandStringValue(HKEY_LOCAL_MACHINE,
+    'SYSTEM\CurrentControlSet\Control\Session Manager\Environment',
+    'Path', NewPath);
+end;
