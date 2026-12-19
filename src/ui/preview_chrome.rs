@@ -8,20 +8,21 @@ use eframe::egui::{
     Ui, Vec2, pos2, vec2,
 };
 
+use super::media_bar;
 use super::preview_view::{Info, NOTCH_FACTOR, Nav};
 use super::theme::{self, icons};
 use crate::model::UpAxis;
-use crate::preview::PreviewState;
+use crate::preview::{MediaMode, PreviewState};
 
 pub const BANNER_H: f32 = 44.0;
-const BANNER_BG: Color32 = Color32::from_black_alpha(200);
+pub(super) const BANNER_BG: Color32 = Color32::from_black_alpha(200);
 const OVERLAY_BG: Color32 = Color32::from_black_alpha(153);
-const TEXT: Color32 = Color32::from_rgb(0xC9, 0xC9, 0xD1);
-const STRONG: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF5);
+pub(super) const TEXT: Color32 = Color32::from_rgb(0xC9, 0xC9, 0xD1);
+pub(super) const STRONG: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF5);
 const HINT: Color32 = Color32::from_rgb(0x6E, 0x6E, 0x78);
-const SEPARATOR: Color32 = Color32::from_rgb(0x34, 0x34, 0x3B);
+pub(super) const SEPARATOR: Color32 = Color32::from_rgb(0x34, 0x34, 0x3B);
 const RAIL: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x22);
-const BUTTON: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30);
+pub(super) const BUTTON: Color32 = Color32::from_rgb(0x2A, 0x2A, 0x30);
 const GAP: f32 = 12.0;
 const ARROW_SIZE: f32 = 44.0;
 const ARROW_MARGIN: f32 = 16.0;
@@ -30,22 +31,67 @@ const PILL_PAD: f32 = 14.0;
 const PILL_GAP: f32 = 14.0;
 /// The pill stays up this long after the last pointer movement.
 const HELP_IDLE_SECS: f64 = 2.0;
-const HELP_FADE_SECS: f32 = 0.15;
+pub(super) const HELP_FADE_SECS: f32 = 0.15;
+/// Room kept between the help pill and the media bar under it.
+const PILL_BAR_GAP: f32 = 10.0;
+/// The pill is dropped when it would come closer than this to the window edges.
+const PILL_SIDE_MARGIN: f32 = 16.0;
 
-const IMAGE_HELP: [(&str, &str); 5] = [
+const IMAGE_HELP: &[(&str, &str)] = &[
     ("← →", "précédente / suivante"),
     ("Molette", "zoom au curseur"),
     ("Glisser", "déplacer"),
     ("0", "ajuster"),
     ("Espace", "fermer"),
 ];
-const MODEL_HELP: [(&str, &str); 5] = [
+const MODEL_HELP: &[(&str, &str)] = &[
     ("Clic milieu", "orbite"),
     ("Maj + clic milieu", "déplacer"),
     ("Molette", "rapprocher"),
     ("U", "Y/Z-up"),
     ("← →", "modèle suivant"),
 ];
+const VIDEO_HELP: &[(&str, &str)] = &[
+    ("Espace", "lecture / pause"),
+    ("Maj + ← →", "± 5 s"),
+    ("M", "son"),
+    ("← →", "précédente / suivante"),
+    ("Molette", "zoom"),
+    ("Échap", "fermer"),
+];
+const AUDIO_HELP: &[(&str, &str)] = &[
+    ("Espace", "lecture / pause"),
+    ("Maj + ← →", "± 5 s"),
+    ("M", "son"),
+    ("← →", "précédent / suivant"),
+    ("Échap", "fermer"),
+];
+
+/// What the preview shows, which decides the controls around it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Content {
+    Image,
+    Model,
+    Video,
+    Audio,
+}
+
+impl Content {
+    pub fn of(state: &PreviewState) -> Self {
+        if state.model.is_some() {
+            return Content::Model;
+        }
+        match state.media_mode() {
+            Some(MediaMode::Video) => Content::Video,
+            Some(MediaMode::Audio) => Content::Audio,
+            None => Content::Image,
+        }
+    }
+
+    pub fn is_media(self) -> bool {
+        matches!(self, Content::Video | Content::Audio)
+    }
+}
 
 fn medium(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(theme::MEDIUM.into()))
@@ -55,17 +101,18 @@ fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(theme::SEMIBOLD.into()))
 }
 
-fn mono(size: f32) -> FontId {
+pub(super) fn mono(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
-fn help_visible(now: f64, last_motion: f64) -> bool {
+pub(super) fn help_visible(now: f64, last_motion: f64) -> bool {
     now - last_motion < HELP_IDLE_SECS
 }
 
 /// Where the chrome sits; computed before the content so it can shield the image from input.
 pub struct Layout {
     rect: Rect,
+    pub(super) content: Content,
     is_model: bool,
     banner: Rect,
     /// Opacity of the help pill; it only blocks input while above zero.
@@ -73,16 +120,25 @@ pub struct Layout {
     prev: Rect,
     next: Rect,
     pill: Rect,
+    pill_fits: bool,
+    /// Where the media bar sits, and its opacity; it only blocks input while above zero.
+    pub(super) bar: Rect,
+    pub(super) bar_t: f32,
 }
 
 impl Layout {
-    pub fn new(ui: &Ui, rect: Rect, is_model: bool, help_t: f32) -> Self {
+    pub fn new(ui: &Ui, rect: Rect, content: Content, help_t: f32, bar_t: f32) -> Self {
+        let is_model = content == Content::Model;
         let banner = Rect::from_min_size(rect.min, vec2(rect.width(), BANNER_H));
         let arrow = |x: f32| Rect::from_center_size(pos2(x, rect.center().y), Vec2::splat(ARROW_SIZE));
-        let bottom = if is_model { 14.0 } else { 16.0 };
+        let bottom = match content {
+            Content::Model => 14.0,
+            Content::Image => 16.0,
+            Content::Video | Content::Audio => media_bar::BAR_MARGIN + media_bar::BAR_H + PILL_BAR_GAP,
+        };
         let width = {
             let painter = ui.painter();
-            let items = help_items(is_model);
+            let items = help_items(content);
             let text: f32 = items
                 .iter()
                 .map(|(key, label)| {
@@ -99,19 +155,30 @@ impl Layout {
         );
         Self {
             rect,
+            content,
             is_model,
             banner,
             prev: arrow(rect.min.x + ARROW_MARGIN + ARROW_SIZE / 2.0),
             next: arrow(rect.max.x - ARROW_MARGIN - ARROW_SIZE / 2.0),
             pill,
+            pill_fits: width <= rect.width() - 2.0 * PILL_SIDE_MARGIN,
             help_t,
+            bar: media_bar::bar_rect(rect),
+            bar_t,
         }
+    }
+
+    fn pill_visible(&self) -> bool {
+        self.help_t > 0.0 && self.pill_fits
     }
 
     fn rects(&self) -> Vec<Rect> {
         let mut rects = vec![self.banner, self.prev, self.next];
-        if self.help_t > 0.0 {
+        if self.pill_visible() {
             rects.push(self.pill);
+        }
+        if self.content.is_media() && self.bar_t > 0.0 {
+            rects.push(self.bar);
         }
         rects
     }
@@ -128,15 +195,21 @@ impl Layout {
     }
 }
 
-fn help_items(is_model: bool) -> &'static [(&'static str, &'static str); 5] {
-    if is_model { &MODEL_HELP } else { &IMAGE_HELP }
+fn help_items(content: Content) -> &'static [(&'static str, &'static str)] {
+    match content {
+        Content::Image => IMAGE_HELP,
+        Content::Model => MODEL_HELP,
+        Content::Video => VIDEO_HELP,
+        Content::Audio => AUDIO_HELP,
+    }
 }
 
 pub fn show(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -> Option<Nav> {
     let mut nav = banner(ui, state, info, layout);
     nav = arrows(ui, info, layout).or(nav);
     help_pill(ui, layout);
-    nav
+    let bar = media_bar::show(ui, state, layout);
+    nav.or(bar)
 }
 
 fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -> Option<Nav> {
@@ -160,12 +233,14 @@ fn banner(ui: &mut Ui, state: &mut PreviewState, info: &Info, layout: &Layout) -
             model.toggle_up();
         }
     } else {
-        if icon_text_button(ui, "fit", &mut right, cy, &[("Ajuster", medium(12.5), STRONG), ("0", mono(12.0), weak)]) {
-            refit = true;
+        if layout.content != Content::Audio {
+            if icon_text_button(ui, "fit", &mut right, cy, &[("Ajuster", medium(12.5), STRONG), ("0", mono(12.0), weak)]) {
+                refit = true;
+            }
+            separator(ui, &mut right, cy);
+            zoom_group(ui, &mut right, cy, state, layout.rect.center());
+            separator(ui, &mut right, cy);
         }
-        separator(ui, &mut right, cy);
-        zoom_group(ui, &mut right, cy, state, layout.rect.center());
-        separator(ui, &mut right, cy);
         let (n, total) = info.position;
         let galley = ui.painter().layout_no_wrap(format!("{n} / {total}"), mono(12.0), TEXT);
         right -= galley.size().x;
@@ -245,7 +320,7 @@ fn fit_text(ui: &Ui, text: &str, font: FontId, color: Color32, max_width: f32) -
     ui.painter().layout_job(job)
 }
 
-fn hovered_fill(fill: Color32) -> Color32 {
+pub(super) fn hovered_fill(fill: Color32) -> Color32 {
     if fill.a() == 0 { Color32::from_white_alpha(22) } else { fill.lerp_to_gamma(Color32::WHITE, 0.1) }
 }
 
@@ -344,10 +419,11 @@ fn segmented_up(ui: &mut Ui, right: &mut f32, cy: f32, up: Option<UpAxis>) -> bo
 
 fn arrows(ui: &mut Ui, info: &Info, layout: &Layout) -> Option<Nav> {
     let (n, total) = info.position;
-    let (prev_tip, next_tip) = if layout.is_model {
-        ("Modèle précédent (←)", "Modèle suivant (→)")
-    } else {
-        ("Image précédente (←)", "Image suivante (→)")
+    let (prev_tip, next_tip) = match layout.content {
+        Content::Model => ("Modèle précédent (←)", "Modèle suivant (→)"),
+        Content::Video => ("Vidéo précédente (←)", "Vidéo suivante (→)"),
+        Content::Audio => ("Son précédent (←)", "Son suivant (→)"),
+        Content::Image => ("Image précédente (←)", "Image suivante (→)"),
     };
     let mut nav = None;
     for (name, rect, glyph, tip, enabled, step) in [
@@ -386,14 +462,14 @@ pub fn help_alpha(ui: &Ui, state: &mut PreviewState) -> f32 {
 
 fn help_pill(ui: &mut Ui, layout: &Layout) {
     let t = layout.help_t;
-    if t <= 0.0 {
+    if !layout.pill_visible() {
         return;
     }
     let painter = ui.painter();
     painter.rect_filled(layout.pill, CornerRadius::same(15), BANNER_BG.gamma_multiply(t));
     let mut x = layout.pill.min.x + PILL_PAD;
     let cy = layout.pill.center().y;
-    for (key, label) in help_items(layout.is_model) {
+    for (key, label) in help_items(layout.content) {
         for (text, font, color, gap) in
             [(key, semibold(12.0), STRONG, 5.0), (label, FontId::proportional(12.0), TEXT, PILL_GAP)]
         {

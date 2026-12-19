@@ -1,4 +1,6 @@
-use std::time::SystemTime;
+use std::borrow::Cow;
+use std::path::Path;
+use std::time::{Duration as MediaDuration, SystemTime};
 
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDateTime, TimeZone, Timelike};
 use eframe::egui::{Align, Color32, Context, Frame, Label, Layout, Margin, RichText, Sense, Ui, vec2};
@@ -99,15 +101,41 @@ pub fn group_thousands(n: u32) -> String {
     out
 }
 
+/// `0:42`, or `1:02:03` from one hour on; whole seconds, rounded down.
+pub fn duration_text(duration: MediaDuration) -> String {
+    let total = duration.as_secs();
+    let (hours, minutes, seconds) = (total / 3600, total / 60 % 60, total % 60);
+    if hours > 0 { format!("{hours}:{minutes:02}:{seconds:02}") } else { format!("{minutes}:{seconds:02}") }
+}
+
+/// Format label of a tile: `MP4 · 0:42` once the length of a media is known.
+pub fn badge_text(path: &Path, duration: Option<MediaDuration>) -> Option<Cow<'static, str>> {
+    let badge = formats::badge(path)?;
+    Some(match duration {
+        Some(d) if crate::preview::is_media(path) => Cow::Owned(format!("{badge} · {}", duration_text(d))),
+        _ => Cow::Borrowed(badge),
+    })
+}
+
 /// Empty for `.blend` files, whose size says nothing about the scene.
+///
+/// A sound has no size in pixels: only its length, when known.
 pub fn dims_text(entry: &Entry) -> String {
+    let length = entry.duration.map(duration_text);
     match formats::kind(&entry.path) {
         Some(MediaKind::Model) => triangles_text(entry.triangles),
         Some(MediaKind::Blend) => String::new(),
-        _ => match entry.dims {
-            Some((w, h)) => format!("{w} × {h}"),
-            None => "? × ?".to_string(),
-        },
+        Some(MediaKind::Audio) => length.unwrap_or_default(),
+        _ => {
+            let dims = match entry.dims {
+                Some((w, h)) => format!("{w} × {h}"),
+                None => "? × ?".to_string(),
+            };
+            match length {
+                Some(length) => format!("{dims} · {length}"),
+                None => dims,
+            }
+        }
     }
 }
 
@@ -247,6 +275,7 @@ mod tests {
             size,
             dims,
             triangles: None,
+            duration: None,
             no_preview: false,
             error: false,
             arrived_at: None,
@@ -277,6 +306,41 @@ mod tests {
         e.name = "a.blend".to_string();
         e.path = PathBuf::from("a.blend");
         assert_eq!(meta_text(&e), "2,0 Ko");
+    }
+
+    #[test]
+    fn durations_read_as_a_clock() {
+        let secs = |s: u64| MediaDuration::from_secs(s);
+        assert_eq!(duration_text(MediaDuration::from_millis(900)), "0:00");
+        assert_eq!(duration_text(secs(12)), "0:12");
+        assert_eq!(duration_text(secs(107)), "1:47");
+        assert_eq!(duration_text(secs(3599)), "59:59");
+        assert_eq!(duration_text(secs(3723)), "1:02:03");
+    }
+
+    #[test]
+    fn media_meta_has_the_length_and_a_sound_never_a_size_in_pixels() {
+        let mut video = entry(2048, Some((1920, 1080)), "");
+        video.path = PathBuf::from("a.mp4");
+        assert_eq!(meta_text(&video), "1920 × 1080  ·  2,0 Ko");
+        video.duration = Some(MediaDuration::from_secs(42));
+        assert_eq!(meta_text(&video), "1920 × 1080 · 0:42  ·  2,0 Ko");
+
+        let mut sound = entry(2048, Some((1024, 512)), "");
+        sound.path = PathBuf::from("a.mp3");
+        assert_eq!(meta_text(&sound), "2,0 Ko");
+        sound.duration = Some(MediaDuration::from_secs(42));
+        assert_eq!(meta_text(&sound), "0:42  ·  2,0 Ko");
+        assert!(!dims_text(&sound).contains("1024"));
+    }
+
+    #[test]
+    fn the_badge_gains_the_length_of_a_media_only() {
+        let length = Some(MediaDuration::from_secs(42));
+        assert_eq!(badge_text(Path::new("a.mp4"), length).as_deref(), Some("MP4 · 0:42"));
+        assert_eq!(badge_text(Path::new("a.mp4"), None).as_deref(), Some("MP4"));
+        assert_eq!(badge_text(Path::new("a.glb"), length).as_deref(), Some("GLB"));
+        assert_eq!(badge_text(Path::new("a.png"), length), None);
     }
 
     #[test]

@@ -1,2 +1,3 @@
 installer/bin/moz text eol=lf
 installer/bin/moz.cmd text eol=crlf
+tests/fixtures/media/make_fixtures.sh text eol=lf

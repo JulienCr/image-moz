@@ -7,6 +7,7 @@ pub mod geometry;
 pub mod instance;
 pub mod layout;
 pub mod library;
+pub mod media;
 pub mod model;
 pub mod openexr;
 pub mod photoshop;

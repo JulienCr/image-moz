@@ -8,12 +8,14 @@ use eframe::egui_wgpu::RenderState;
 
 use super::preview_chrome as chrome;
 use super::theme;
+use super::{media_bar, waveform};
 use crate::formats::{self, MediaKind};
+use crate::media::Volume;
 use crate::model::gpu::ModelRenderer;
-use crate::preview::{PreviewState, ViewTransform, fit_area};
+use crate::preview::{MediaMode, PreviewState, ViewTransform, fit_area};
 
 /// Space kept around a fitted image, below the banner.
-const FIT_MARGIN: f32 = 8.0;
+pub(super) const FIT_MARGIN: f32 = 8.0;
 const FULL_UV: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 pub(super) const NOTCH_FACTOR: f32 = 1.1;
 /// Touchpads report points; this many make one wheel notch.
@@ -44,6 +46,8 @@ pub enum Nav {
     Step(isize),
     /// The file name in the banner is being dragged out.
     DragFile,
+    /// The volume was changed from the media bar.
+    Volume(Volume),
 }
 
 /// Draws the preview in the remaining space; `thumb` stands in until the original is decoded.
@@ -51,7 +55,9 @@ pub fn show(ui: &mut Ui, state: &mut PreviewState, thumb: Option<&TextureHandle>
     let rect = ui.available_rect_before_wrap();
     let response = ui.allocate_rect(rect, Sense::click_and_drag());
     let help_t = chrome::help_alpha(ui, state);
-    let layout = chrome::Layout::new(ui, rect, state.model.is_some(), help_t);
+    let content = chrome::Content::of(state);
+    let bar_t = media_bar::alpha(ui, state, content, rect);
+    let layout = chrome::Layout::new(ui, rect, content, help_t, bar_t);
     let blocked = layout.pointer_over(ui);
     // Registered after the image response, these sit on top and swallow presses meant for pan or zoom.
     layout.block_input(ui, response.id);
@@ -71,7 +77,7 @@ fn paint_content(
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 0.0, theme::palette(ui.ctx()).preview_bg);
 
-    let texture = state.image.as_ref().or(thumb);
+    let texture = state.image.clone().or_else(|| thumb.cloned());
     if state.deleted {
         painter.text(rect.center(), Align2::CENTER_CENTER, "Fichier supprimé", FontId::proportional(16.0), Color32::GRAY);
         return;
@@ -85,7 +91,12 @@ fn paint_content(
         show_model(ui, response, rect, state, gpu, blocked);
         return;
     }
-    let Some(size) = state.display_size.or_else(|| texture.map(TextureHandle::size_vec2)) else {
+    if state.media_mode() == Some(MediaMode::Audio) {
+        let area = media_bar::above_bar(fit_area(rect, chrome::BANNER_H, FIT_MARGIN));
+        waveform::show(ui, state, thumb, area);
+        return;
+    }
+    let Some(size) = state.display_size.or_else(|| texture.as_ref().map(TextureHandle::size_vec2)) else {
         painter.text(rect.center(), Align2::CENTER_CENTER, "Chargement…", FontId::proportional(16.0), Color32::GRAY);
         return;
     };
@@ -107,18 +118,28 @@ fn paint_content(
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     }
     state.transform = Some(transform);
+    if state.media_mode() == Some(MediaMode::Video) {
+        let shown = transform.image_rect(size).size() * ui.pixels_per_point();
+        state.want_pixels(ui.ctx(), shown);
+    }
 
-    if let Some(texture) = texture {
+    if let Some(texture) = &texture {
         painter.image(texture.id(), transform.image_rect(size), FULL_UV, Color32::WHITE);
     }
     if state.image.is_none() {
-        let pos = rect.center_bottom() - Vec2::new(0.0, 24.0);
+        let bottom = if state.has_player() { media_bar::above_bar(rect) } else { rect };
+        let pos = bottom.center_bottom() - Vec2::new(0.0, 24.0);
         painter.text(pos, Align2::CENTER_CENTER, "Chargement…", FontId::proportional(14.0), Color32::GRAY);
     }
 }
 
 fn error_text(path: &Path, message: &str) -> String {
-    let what = if formats::kind(path) == Some(MediaKind::Model) { "Modèle" } else { "Image" };
+    let what = match formats::kind(path) {
+        Some(MediaKind::Model) => "Modèle",
+        Some(MediaKind::Video) => "Vidéo",
+        Some(MediaKind::Audio) => "Son",
+        _ => "Image",
+    };
     format!("{what} illisible : {message}")
 }
 
@@ -183,6 +204,8 @@ mod tests {
     fn error_text_names_what_could_not_be_read() {
         assert_eq!(error_text(Path::new("a.glb"), "bad"), "Modèle illisible : bad");
         assert_eq!(error_text(Path::new("a.png"), "bad"), "Image illisible : bad");
+        assert_eq!(error_text(Path::new("a.mp4"), "bad"), "Vidéo illisible : bad");
+        assert_eq!(error_text(Path::new("a.wav"), "bad"), "Son illisible : bad");
     }
 
     #[test]

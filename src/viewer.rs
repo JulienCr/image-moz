@@ -81,7 +81,7 @@ impl Viewer {
         }
         match &current {
             Some(_) => self.preview.reload(ctx),
-            None => self.preview.deleted = true,
+            None => self.preview.mark_deleted(),
         }
         self.entry = current;
     }
@@ -114,6 +114,23 @@ mod tests {
         assert_eq!(viewer.preview.index, 2);
         viewer.step(&ctx, -1);
         assert_eq!(viewer.preview.index, 0);
+    }
+
+    #[test]
+    fn a_rewritten_media_is_reloaded_keeping_its_state_and_a_deleted_one_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut viewer = viewer_of(dir.path(), &["a.mp3"]);
+        let ctx = Context::default();
+        let loads = viewer.preview.loads();
+        viewer.preview.pause();
+        std::fs::write(dir.path().join("a.mp3"), b"rewritten").unwrap();
+        viewer.check(&ctx);
+        assert!(viewer.preview.loads() > loads, "the file was loaded again");
+        assert_eq!(viewer.preview.is_playing(), Some(false), "paused stays paused");
+
+        std::fs::remove_file(dir.path().join("a.mp3")).unwrap();
+        viewer.check(&ctx);
+        assert!(viewer.preview.deleted && !viewer.preview.has_player());
     }
 
     #[test]

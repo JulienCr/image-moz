@@ -108,6 +108,27 @@ Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.heif\shell\ImageMo
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
 Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.avif\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wav\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wav\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.wav\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp3\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp3\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.mp3\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ogg\shell\ImageMoz"; ValueType: string; ValueData: "{#MenuLabel}"; Flags: uninsdeletekey
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ogg\shell\ImageMoz"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\{#ExeName}"",0"
+Root: HKLM; Subkey: "Software\Classes\SystemFileAssociations\.ogg\shell\ImageMoz\command"; ValueType: string; ValueData: """{app}\{#ExeName}"" ""%1"""
 
 [Code]
 function NeedsAddPath(Param: string): Boolean;

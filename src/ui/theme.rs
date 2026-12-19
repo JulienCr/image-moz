@@ -334,6 +334,11 @@ pub mod icons {
     pub const MOON: &str = "\u{e330}";
     pub const MONITOR: &str = "\u{e32e}";
     pub const NOTE_PENCIL: &str = "\u{e34c}";
+    pub const PLAY: &str = "\u{e3d0}";
+    pub const PAUSE: &str = "\u{e39e}";
+    pub const SPEAKER_HIGH: &str = "\u{e44a}";
+    pub const SPEAKER_X: &str = "\u{e45c}";
+    pub const ARROW_COUNTER_CLOCKWISE: &str = "\u{e038}";
 }
 
 #[cfg(test)]

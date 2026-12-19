@@ -57,10 +57,10 @@ impl Codec {
 }
 
 /// Initialises COM on the calling thread and undoes it on drop.
-struct ComGuard(bool);
+pub(crate) struct ComGuard(bool);
 
 impl ComGuard {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         // S_OK and S_FALSE both need a matching uninitialize; a conflicting apartment model does not.
         ComGuard(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
     }

@@ -2,7 +2,7 @@ pub mod cache;
 pub mod pipeline;
 
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use cache::DiskCache;
 pub use pipeline::ThumbPipeline;
@@ -42,6 +42,8 @@ pub struct Thumb {
     pub orig_dims: (u32, u32),
     /// Triangle count of a 3D model; `None` for everything else.
     pub triangles: Option<u32>,
+    /// Length of an audio or video file; `None` for everything else.
+    pub duration: Option<Duration>,
 }
 
 #[derive(Clone)]

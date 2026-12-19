@@ -4,7 +4,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui::{self, Context};
@@ -13,7 +13,7 @@ use crate::config::{self, Config, FolderSettings, WindowSession};
 use crate::geometry;
 use crate::layout::{self, Dir};
 use crate::library::{self, Entry, FsChange, Library, SortOrder};
-use crate::preview::PreviewState;
+use crate::preview::{self, PreviewState};
 use crate::scratchpads::Scanner;
 use crate::selection::Selection;
 use crate::ui::gallery::{Gallery, Thumbs};
@@ -108,6 +108,8 @@ pub struct Tab {
     /// Order the selection positions refer to, with the gallery version it came from.
     pub order_snapshot: (u64, Vec<PathBuf>),
     pub preview: Option<PreviewState>,
+    /// Modification time and size of the previewed file when it was loaded.
+    preview_stamp: Option<(SystemTime, u64)>,
     pub folder_issue: Option<FolderIssue>,
     /// Images that arrived since the tab was last visible.
     pub unseen: usize,
@@ -159,6 +161,7 @@ impl Tab {
             scroll_to: None,
             order_snapshot: (0, Vec::new()),
             preview: None,
+            preview_stamp: None,
             folder_issue: None,
             unseen: 0,
             visible: false,
@@ -295,6 +298,7 @@ impl Tab {
                         Some(old) if old.mtime == entry.mtime && old.size == entry.size => {
                             entry.dims = old.dims;
                             entry.triangles = old.triangles;
+                            entry.duration = old.duration;
                             entry.no_preview = old.no_preview;
                             entry.error = old.error;
                             entry.arrived_at = old.arrived_at;
@@ -411,6 +415,7 @@ impl Tab {
             .get(&path)
             .and_then(|e| e.dims)
             .map(|(w, h)| egui::vec2(w as f32, h as f32));
+        self.preview_stamp = self.library.get(&path).map(|e| (e.mtime, e.size));
         match &mut self.preview {
             Some(preview) => preview.show(ctx, id, path, hint),
             None => self.preview = Some(PreviewState::open(ctx, id, path, hint)),
@@ -434,12 +439,13 @@ impl Tab {
     }
 
     /// Keeps the preview on its file when the gallery order changes underneath it.
-    pub fn sync_preview(&mut self) {
-        let Some(preview) = &mut self.preview else { return };
-        if self.library.get(&preview.path).is_none() {
-            self.preview = None;
+    ///
+    /// A rewritten video or sound is loaded again; a deleted file closes the preview.
+    pub fn sync_preview(&mut self, ctx: &Context) {
+        if !self.reload_rewritten_preview(ctx) {
             return;
         }
+        let Some(preview) = &mut self.preview else { return };
         let order = self.gallery.order();
         if order.get(preview.index) == Some(&preview.path) {
             return;
@@ -447,6 +453,32 @@ impl Tab {
         match order.iter().position(|p| *p == preview.path) {
             Some(i) => preview.index = i,
             None => self.preview = None,
+        }
+    }
+
+    /// Reloads a rewritten video or sound; false once the preview is closed because its file is gone.
+    fn reload_rewritten_preview(&mut self, ctx: &Context) -> bool {
+        let Some(preview) = &mut self.preview else { return false };
+        let Some(entry) = self.library.get(&preview.path) else {
+            self.preview = None;
+            return false;
+        };
+        let stamp = Some((entry.mtime, entry.size));
+        if stamp != self.preview_stamp {
+            self.preview_stamp = stamp;
+            if preview::is_media(&preview.path) {
+                preview.reload(ctx);
+            }
+        }
+        true
+    }
+
+    /// A tab that is not the one its window shows must not keep playing.
+    pub fn pause_when_hidden(&mut self) {
+        if let Some(preview) = self.preview.as_mut().filter(|_| !self.visible)
+            && preview.is_playing() == Some(true)
+        {
+            preview.pause();
         }
     }
 
@@ -747,6 +779,65 @@ mod tests {
         let missing = dir.path().join("nope");
         assert_eq!(OpenTarget::from_path(&missing).unwrap().folder, missing);
         assert_eq!(OpenTarget::from_path(Path::new("")), None);
+    }
+
+    fn scanned_tab(ctx: &Context, thumbs: &mut Thumbs, folder: &Path) -> Tab {
+        let mut tab = Tab::open(ctx, folder.to_path_buf(), FolderSettings::default());
+        for _ in 0..200 {
+            tab.pump(ctx, thumbs);
+            if !tab.is_scanning() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!tab.is_scanning());
+        tab
+    }
+
+    #[test]
+    fn a_media_in_a_tab_that_is_no_longer_shown_is_paused() {
+        let (_root, d) = dirs(2);
+        let ctx = Context::default();
+        let mut window = window_of(&d);
+        for tab in &mut window.tabs {
+            tab.preview = Some(PreviewState::open(&ctx, 0, crate::media::fixture("tone.wav"), None));
+        }
+        window.activate(0);
+        for tab in &mut window.tabs {
+            tab.pause_when_hidden();
+        }
+        let playing: Vec<_> = window.tabs.iter().map(|t| t.preview.as_ref().unwrap().is_playing()).collect();
+        assert_eq!(playing, [Some(true), Some(false)], "only the hidden tab is paused");
+    }
+
+    #[test]
+    fn a_media_rewritten_in_a_tab_is_reloaded_and_stays_paused() {
+        let (root, d) = dirs(1);
+        let (ctx, path) = (Context::default(), d[0].join("a.mp3"));
+        std::fs::write(&path, b"first").unwrap();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
+        let entry = tab.library.get(&path).expect("the sound is listed");
+        tab.preview_stamp = Some((entry.mtime, entry.size));
+        let mut preview = PreviewState::open(&ctx, 0, path.clone(), None);
+        preview.pause();
+        let loads = preview.loads();
+        tab.preview = Some(preview);
+
+        tab.reload_rewritten_preview(&ctx);
+        assert_eq!(tab.preview.as_ref().unwrap().loads(), loads, "an untouched file is not reloaded");
+        std::fs::write(&path, b"second, longer").unwrap();
+        tab.apply_change(&mut thumbs, &FsChange::Upsert(path.clone()));
+        tab.reload_rewritten_preview(&ctx);
+        let preview = tab.preview.as_ref().unwrap();
+        assert!(preview.loads() > loads);
+        assert_eq!(preview.is_playing(), Some(false));
+
+        std::fs::remove_file(&path).unwrap();
+        tab.apply_change(&mut thumbs, &FsChange::Remove(path));
+        tab.reload_rewritten_preview(&ctx);
+        assert!(tab.preview.is_none(), "a deleted file closes its preview and stops its sound");
     }
 
     #[test]

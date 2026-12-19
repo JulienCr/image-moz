@@ -2,13 +2,18 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::{Thumb, ThumbKey};
 
-const MAGIC: &[u8; 4] = b"IMZ2";
-const HEADER_LEN: usize = 16;
+/// Current format: dimensions, triangles, then the duration in milliseconds.
+const MAGIC: &[u8; 4] = b"IMZ3";
+const HEADER_LEN: usize = 24;
+/// Entries written before durations existed are still read, without one.
+const MAGIC_V2: &[u8; 4] = b"IMZ2";
+const HEADER_LEN_V2: usize = 16;
 const NO_TRIANGLES: u32 = u32::MAX;
+const NO_DURATION: u64 = u64::MAX;
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone)]
@@ -53,6 +58,8 @@ impl DiskCache {
         bytes.extend_from_slice(&thumb.orig_dims.0.to_le_bytes());
         bytes.extend_from_slice(&thumb.orig_dims.1.to_le_bytes());
         bytes.extend_from_slice(&thumb.triangles.unwrap_or(NO_TRIANGLES).to_le_bytes());
+        let millis = thumb.duration.map_or(NO_DURATION, |d| d.as_millis().min(u128::from(NO_DURATION - 1)) as u64);
+        bytes.extend_from_slice(&millis.to_le_bytes());
         let mut qoi = Cursor::new(Vec::new());
         thumb
             .image
@@ -106,19 +113,23 @@ impl DiskCache {
 }
 
 fn decode(bytes: &[u8]) -> Option<Thumb> {
-    if bytes.len() < HEADER_LEN || &bytes[..4] != MAGIC {
-        return None;
-    }
-    let w = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
-    let h = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
-    let triangles = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-    let image = image::load_from_memory_with_format(&bytes[HEADER_LEN..], image::ImageFormat::Qoi)
+    let (header_len, has_duration) = match bytes.get(..4)? {
+        m if m == MAGIC => (HEADER_LEN, true),
+        m if m == MAGIC_V2 => (HEADER_LEN_V2, false),
+        _ => return None,
+    };
+    let w = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    let h = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?);
+    let triangles = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?);
+    let millis = if has_duration { u64::from_le_bytes(bytes.get(16..24)?.try_into().ok()?) } else { NO_DURATION };
+    let image = image::load_from_memory_with_format(bytes.get(header_len..)?, image::ImageFormat::Qoi)
         .ok()?
         .to_rgba8();
     Some(Thumb {
         image,
         orig_dims: (w, h),
         triangles: (triangles != NO_TRIANGLES).then_some(triangles),
+        duration: (millis != NO_DURATION).then(|| Duration::from_millis(millis)),
     })
 }
 
@@ -135,6 +146,7 @@ mod tests {
             image,
             orig_dims: (w * 4, h * 4),
             triangles: None,
+            duration: None,
         }
     }
 
@@ -188,6 +200,46 @@ mod tests {
         t.triangles = None;
         cache.put(ThumbKey(2), &t).unwrap();
         assert_eq!(cache.get(ThumbKey(2)).unwrap().triangles, None);
+    }
+
+    #[test]
+    fn cache_roundtrips_duration() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
+        let mut t = thumb(8, 8);
+        t.duration = Some(Duration::from_millis(83_250));
+        cache.put(ThumbKey(1), &t).unwrap();
+        assert_eq!(cache.get(ThumbKey(1)).unwrap().duration, t.duration);
+        t.duration = None;
+        cache.put(ThumbKey(2), &t).unwrap();
+        assert_eq!(cache.get(ThumbKey(2)).unwrap().duration, None);
+    }
+
+    #[test]
+    fn previous_cache_format_is_still_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
+        let t = thumb(8, 6);
+        let mut qoi = Cursor::new(Vec::new());
+        t.image.write_to(&mut qoi, image::ImageFormat::Qoi).unwrap();
+        let mut bytes = b"IMZ2".to_vec();
+        for field in [32u32, 24, 7] {
+            bytes.extend_from_slice(&field.to_le_bytes());
+        }
+        bytes.extend_from_slice(&qoi.into_inner());
+        fs::write(cache.path_for(ThumbKey(1)), bytes).unwrap();
+        let got = cache.get(ThumbKey(1)).unwrap();
+        assert_eq!((got.image, got.orig_dims, got.triangles, got.duration), (t.image, (32, 24), Some(7), None));
+    }
+
+    #[test]
+    fn truncated_header_is_a_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
+        for bytes in [&b"IMZ3"[..], b"IMZ3\x01\0\0\0", b"IMZ2\x01\0\0\0\x01\0\0\0\xff\xff\xff\xff"] {
+            fs::write(cache.path_for(ThumbKey(1)), bytes).unwrap();
+            assert!(cache.get(ThumbKey(1)).is_none());
+        }
     }
 
     #[test]

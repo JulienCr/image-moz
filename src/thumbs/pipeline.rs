@@ -7,10 +7,15 @@ use crossbeam_channel::{Receiver, Sender};
 use super::{
     CACHE_CEILING, DiskCache, THUMB_SIZE, Thumb, ThumbJob, ThumbKey, ThumbOutcome, ThumbResult,
 };
-use crate::formats;
+use crate::formats::{self, MediaKind};
+
+/// Each 4K decoder holds hundreds of megabytes, so only a few videos are open at once.
+const MAX_VIDEOS: usize = 4;
 
 #[derive(Default)]
 struct State {
+    /// Videos being worked on, thumbnails and probes together.
+    videos: usize,
     wanted: VecDeque<ThumbJob>,
     probe: VecDeque<ThumbJob>,
     in_flight: HashSet<ThumbKey>,
@@ -28,6 +33,16 @@ struct Shared {
 enum Work {
     Thumb(ThumbJob),
     Probe(ThumbJob),
+}
+
+fn is_video(job: &ThumbJob) -> bool {
+    formats::kind(&job.path) == Some(MediaKind::Video)
+}
+
+/// The most urgent job that may start now: at the video limit, other files go ahead.
+fn take_next(queue: &mut VecDeque<ThumbJob>, videos: usize) -> Option<ThumbJob> {
+    let at = queue.iter().position(|j| videos < MAX_VIDEOS || !is_video(j))?;
+    queue.remove(at)
 }
 
 pub struct ThumbPipeline {
@@ -120,14 +135,17 @@ fn next_work(shared: &Shared) -> Option<Work> {
         if st.shutdown {
             return None;
         }
-        if let Some(job) = st.wanted.pop_front() {
+        let videos = st.videos;
+        if let Some(job) = take_next(&mut st.wanted, videos) {
             if st.in_flight.insert(job.key) {
+                st.videos += usize::from(is_video(&job));
                 return Some(Work::Thumb(job));
             }
             continue;
         }
-        if let Some(job) = st.probe.pop_front() {
+        if let Some(job) = take_next(&mut st.probe, videos) {
             if st.probe_in_flight.insert(job.key) {
+                st.videos += usize::from(is_video(&job));
                 return Some(Work::Probe(job));
             }
             continue;
@@ -165,6 +183,10 @@ fn worker(
             } else {
                 st.in_flight.remove(&job.key);
                 st.done.insert(job.key);
+            }
+            if is_video(&job) {
+                st.videos -= 1;
+                shared.cond.notify_one();
             }
         }
         let result = ThumbResult {
@@ -208,7 +230,7 @@ fn make_thumb(cache: &DiskCache, job: &ThumbJob) -> ThumbOutcome {
     } else {
         decoded.image
     };
-    let thumb = Thumb { image, orig_dims, triangles: decoded.triangles };
+    let thumb = Thumb { image, orig_dims, triangles: decoded.triangles, duration: decoded.duration };
     if let Err(e) = cache.put(job.key, &thumb) {
         log::warn!("thumbnail cache write failed: {e}");
     }
@@ -245,6 +267,17 @@ mod tests {
         }
     }
 
+    fn wait_many(p: &ThumbPipeline, count: usize) -> Vec<ThumbResult> {
+        let start = Instant::now();
+        let mut results = Vec::new();
+        while results.len() < count {
+            results.extend(p.try_iter());
+            assert!(start.elapsed() < Duration::from_secs(20), "timeout");
+            thread::sleep(Duration::from_millis(10));
+        }
+        results
+    }
+
     fn write_png(path: &Path, w: u32, h: u32) {
         image::RgbaImage::from_pixel(w, h, image::Rgba([10, 200, 30, 255]))
             .save(path)
@@ -268,6 +301,36 @@ mod tests {
         let t = ready(wait_one(&p));
         assert_eq!(t.image.dimensions(), (512, 256));
         assert_eq!(t.orig_dims, (2000, 1000));
+    }
+
+    #[test]
+    fn images_go_ahead_of_videos_once_enough_videos_are_open() {
+        let queued = |names: &[&str]| -> VecDeque<ThumbJob> {
+            names.iter().zip(0..).map(|(n, k)| ThumbJob { path: n.into(), key: ThumbKey(k) }).collect()
+        };
+        let mut queue = queued(&["a.mp4", "b.mkv", "c.png"]);
+        let mut next = |videos| take_next(&mut queue, videos).map(|j| j.path);
+        assert_eq!(next(MAX_VIDEOS), Some("c.png".into()), "the limit holds back videos only");
+        assert_eq!(next(MAX_VIDEOS), None);
+        assert_eq!(next(MAX_VIDEOS - 1), Some("a.mp4".into()), "order is kept below the limit");
+    }
+
+    #[test]
+    fn more_videos_than_the_limit_all_get_a_thumbnail() {
+        let dir = tempfile::tempdir().unwrap();
+        let jobs: Vec<_> = (0..MAX_VIDEOS * 3)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.mp4"));
+                std::fs::copy(crate::media::fixture("h264_aac.mp4"), &path).unwrap();
+                job(&path)
+            })
+            .collect();
+        let p = pipeline(&dir.path().join("cache"));
+        let count = jobs.len();
+        p.set_wanted(jobs);
+        let results = wait_many(&p, count);
+        assert!(results.iter().all(|r| matches!(r.outcome, ThumbOutcome::Ready(_))));
+        assert_eq!(p.shared.state.lock().unwrap().videos, 0);
     }
 
     #[test]
@@ -391,6 +454,33 @@ mod tests {
         assert!(matches!(wait_one(&p).outcome, ThumbOutcome::NoPreview));
         p.set_probe(vec![job(&src)]);
         assert!(matches!(wait_one(&p).outcome, ThumbOutcome::NoPreview));
+    }
+
+    #[test]
+    fn video_and_audio_thumbs_keep_their_duration_through_the_cache() {
+        let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media");
+        let dir = tempfile::tempdir().unwrap();
+        let (video, audio) = (dir.path().join("a.mp4"), dir.path().join("a.wav"));
+        std::fs::copy(media.join("h264_aac.mp4"), &video).unwrap();
+        std::fs::copy(media.join("tone.wav"), &audio).unwrap();
+        let cache_dir = dir.path().join("cache");
+        let jobs = [job(&video), job(&audio)];
+        let p = pipeline(&cache_dir);
+        p.set_wanted(jobs.to_vec());
+        let mut thumbs: Vec<Thumb> = wait_many(&p, 2).into_iter().map(ready).collect();
+        thumbs.sort_by_key(|t| t.orig_dims);
+        assert_eq!(thumbs[0].orig_dims, (160, 90));
+        assert_eq!(thumbs[1].orig_dims, (1024, 512));
+        assert_eq!(thumbs[1].image.dimensions(), (512, 256));
+        assert!(thumbs.iter().all(|t| t.duration.is_some_and(|d| d.as_millis() > 800)));
+        drop(p);
+
+        std::fs::remove_file(&video).unwrap();
+        std::fs::remove_file(&audio).unwrap();
+        let p = pipeline(&cache_dir);
+        p.set_wanted(jobs.to_vec());
+        let cached: Vec<Thumb> = wait_many(&p, 2).into_iter().map(ready).collect();
+        assert!(cached.iter().all(|t| t.duration.is_some_and(|d| d.as_millis() > 800)));
     }
 
     #[test]
