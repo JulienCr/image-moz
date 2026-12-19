@@ -235,6 +235,7 @@ pub fn show(ui: &mut Ui, info: &StatusInfo) {
         live_dot(ui, info.live);
         divider(ui);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(text(concat!("v", env!("CARGO_PKG_VERSION")), p.text_weak));
             if info.selected > 0 {
                 ui.label(text(selected_text(info.selected), p.accent));
             }
