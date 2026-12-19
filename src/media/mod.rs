@@ -23,8 +23,8 @@ use crate::wic::ComGuard;
 
 /// The calling thread's membership of COM, with Media Foundation running.
 ///
-/// Media Foundation and the multithreaded apartment are never shut down: a reader may be
-/// released on another thread after the one that created it has left COM.
+/// Media Foundation and the multithreaded apartment are started once and never shut down, so no
+/// object can outlive them, whichever thread releases it.
 pub(crate) struct MfSession {
     _com: ComGuard,
 }

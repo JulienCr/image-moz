@@ -168,7 +168,8 @@ fn open(path: &Path, kind: Stream) -> Result<Source, OpenError> {
     unsafe { MFCreateAttributes(&mut attributes, 2)? };
     let attributes = attributes.ok_or(DecodeError::Unsupported)?;
     if kind == Stream::Video {
-        // Low latency stops the decoder from queueing frames on every core: 2 to 3 times less memory in 4K.
+        // Without low latency the decoder queues frames on every core, for 2 to 3 times more memory in 4K,
+        // and releasing an HEVC reader often blocks for a second.
         unsafe {
             attributes.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
             attributes.SetUINT32(&MF_LOW_LATENCY, 1)?;
@@ -282,27 +283,7 @@ pub fn video_frame(path: &Path) -> Result<(RgbaImage, Option<Duration>), DecodeE
             .read_near(Duration::ZERO)?
             .ok_or_else(|| DecodeError::Media("Aucune image lisible dans cette vidéo".into()))?,
     };
-    let image = video.to_image(&sample)?;
-    drop(sample);
-    release_in_background(video);
-    Ok((image, duration))
-}
-
-/// Releasing a reader that decoded HEVC can stall for a second inside Media Foundation.
-fn release_in_background(video: VideoSource) {
-    struct Handoff(VideoSource);
-    // SAFETY: the reader lives in the multithreaded apartment, so any MTA thread may release it.
-    unsafe impl Send for Handoff {}
-    impl Handoff {
-        fn release(self) {
-            drop(self.0);
-        }
-    }
-    let handoff = Handoff(video);
-    let _ = std::thread::Builder::new().name("media-release".into()).spawn(move || {
-        let _session = MfSession::new();
-        handoff.release();
-    });
+    Ok((video.to_image(&sample)?, duration))
 }
 
 impl VideoSource {
