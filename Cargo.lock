@@ -1940,6 +1940,7 @@ dependencies = [
  "threemf",
  "tobj",
  "windows",
+ "windows-core",
  "winresource",
  "zip",
 ]

@@ -39,6 +39,7 @@ Décisions issues d'un grilling en trois rounds (2026-10-29).
 PNG, JPEG, WebP, BMP, GIF (première frame seulement), TIFF, EXR, HDR, SVG, PSD,
 HEIC, HEIF, AVIF.
 Modèles 3D : GLB, glTF, OBJ, STL, 3MF, `.blend` (§15).
+Vidéo : MP4, MOV, WebM, MKV. Audio : WAV, MP3, OGG (§17).
 
 - Une image est décodée d'après son contenu, pas son extension (un WebP nommé
   `.png` s'affiche).
@@ -144,7 +145,7 @@ compte.
 | clic droit | menu : « Afficher dans l'Explorateur » (`explorer /select,`) |
 | `Ctrl+C` | copie **les fichiers** sélectionnés (format fichier, collable dans l'Explorateur) **et** le **bitmap** de l'image focus (collable dans Discord, Claude, etc.), sur le même presse-papier |
 | `Ctrl+Alt+C` | copie le ou les chemins absolus, un par ligne |
-| `Espace` | aperçu plein cadre |
+| `Espace` | aperçu plein cadre (lecture d'un média, §17) |
 | `Ctrl+Espace` | visualiseur dans une fenêtre à part (§9) |
 | glisser une tuile | copie le fichier original (ou la sélection si la tuile en fait partie) vers une autre application |
 | `P` | épingle / désépingle |
@@ -188,7 +189,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 ## 11. Configuration persistée
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
-onglet actif, position et taille des fenêtres), layout, taille, règle Bento,
+onglet actif, position et taille des fenêtres), layout, taille, règle Bento, volume,
 position du visualiseur détaché (§9), réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
@@ -392,6 +393,58 @@ reliés à leur session.
   il retient les ids de scratchpad trouvés, les titres et le `cwd`, et n'est
   invalidé que si la date de modification ou la taille du fichier change. Seuls
   les jsonl qui portent un scratchpad affiché sont lus en entier (ligne à ligne).
+
+## 17. Vidéo et audio
+
+Décisions du 2026-12-19.
+
+### Formats
+
+| Type | Conteneurs | Codecs |
+|---|---|---|
+| Vidéo | MP4, MOV, WebM, MKV | H.264, H.265, AV1 |
+| Audio | WAV, MP3, OGG | ceux de Windows (PCM, MP3, Vorbis, Opus) |
+
+- Décodage par **Windows Media Foundation**, sans FFmpeg embarqué. Les autres
+  codecs que Windows sait lire dans ces conteneurs (VP9, par exemple) passent
+  aussi.
+- H.265 et AV1 demandent une extension du Microsoft Store. S'il en manque une,
+  l'erreur la nomme, comme pour HEIC (§3).
+- ProRes n'est pas lu : Windows n'a pas de décodeur.
+- Un fichier ouvert reste modifiable : un outil peut le réécrire, le renommer ou
+  le supprimer pendant la lecture.
+
+### Grille et barre d'état
+
+- Vidéo : une image prise à 10 % de la durée, 3 s au plus.
+- Audio : la forme d'onde du fichier entier.
+- Quatre vidéos au plus sont décodées en même temps ; les autres fichiers passent
+  devant celles qui attendent. Mesuré sur 24 vidéos 4K et 32 cœurs : 1,4 Go de
+  mémoire en pointe, contre 10 Go sans cette limite ni le mode faible latence.
+- Badge de format avec la durée (`MP4 · 0:42`). La barre d'état et l'info-bulle
+  ajoutent la durée aux dimensions ; un son n'a que sa durée.
+- `Ctrl+C` copie le fichier seul, sans bitmap : collé dans Discord, c'est la
+  vidéo qui part, pas une image fixe.
+
+### Aperçu d'un média
+
+La lecture démarre à l'ouverture. Une barre en bas porte lecture/pause, la
+progression (clic ou glisser pour se déplacer), le temps et le volume.
+
+| Entrée | Action |
+|---|---|
+| `Espace` | lecture / pause ; relance depuis le début une fois la fin atteinte |
+| `Échap` | ferme |
+| flèches gauche / droite | fichier précédent / suivant |
+| `Maj` + flèches gauche / droite | recule / avance de 5 s |
+| `M` | coupe ou rétablit le son |
+| molette, glisser, `0` | zoom, déplacement et ajustement d'une vidéo (§9) |
+
+- `Espace` ne ferme donc pas l'aperçu d'un média, contrairement à celui d'une
+  image ou d'un modèle.
+- Le volume et la coupure du son sont mémorisés dans la config.
+- Changer d'onglet met la lecture en pause.
+- Un fichier réécrit pendant la lecture est rechargé.
 
 ## Annexe — briques envisagées (à valider à l'implémentation)
 

@@ -2,7 +2,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,8 @@ pub struct Entry {
     pub dims: Option<(u32, u32)>,
     /// Triangle count of a 3D model, once its thumbnail has been made.
     pub triangles: Option<u32>,
+    /// Length of an audio or video file, once its thumbnail has been made.
+    pub duration: Option<Duration>,
     /// The file is valid but has no preview to draw (a `.blend` without thumbnail).
     pub no_preview: bool,
     pub error: bool,
@@ -127,6 +129,7 @@ pub(crate) fn make_entry(path: &Path, rel_dir: String) -> Option<Entry> {
         size: meta.len(),
         dims: None,
         triangles: None,
+        duration: None,
         no_preview: false,
         error: false,
         arrived_at: None,
@@ -197,6 +200,7 @@ impl Library {
                     }
                     e.dims = None;
                     e.triangles = None;
+                    e.duration = None;
                     e.no_preview = false;
                     e.error = false;
                     return false;
@@ -475,6 +479,7 @@ mod tests {
                 size: 1,
                 dims: None,
                 triangles: None,
+                duration: None,
                 no_preview: false,
                 error: false,
                 arrived_at: None,

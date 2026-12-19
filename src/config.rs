@@ -1,5 +1,6 @@
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::SortOrder;
+use crate::media::Volume;
 use crate::scratchpads::ScratchpadSettings;
 use crate::ui::theme::ThemeChoice;
 use directories::BaseDirs;
@@ -69,6 +70,9 @@ pub struct Config {
     pub target_size: f32,
     pub bento_rule: BentoRule,
     pub theme: ThemeChoice,
+    /// Playback volume of videos and sounds, 0.0 to 1.0.
+    pub volume: f32,
+    pub muted: bool,
     pub scratchpads: ScratchpadSettings,
     /// Folder tabs opened from a scratchpad: folder key to the session name they are titled with.
     pub scratchpad_tabs: BTreeMap<String, String>,
@@ -91,6 +95,8 @@ impl Default for Config {
             target_size: DEFAULT_SIZE,
             bento_rule: BentoRule::default(),
             theme: ThemeChoice::default(),
+            volume: 1.0,
+            muted: false,
             scratchpads: ScratchpadSettings::default(),
             scratchpad_tabs: BTreeMap::new(),
             folders: BTreeMap::new(),
@@ -161,6 +167,7 @@ impl Config {
                 } else {
                     DEFAULT_SIZE
                 };
+                cfg.volume = if cfg.volume.is_finite() { cfg.volume.clamp(0.0, 1.0) } else { 1.0 };
                 cfg.migrate_legacy();
                 cfg
             }
@@ -191,6 +198,18 @@ impl Config {
         state.recursive = recursive.unwrap_or(state.recursive);
         state.sort = sort.unwrap_or(state.sort);
         self.session.windows.push(WindowSession { tabs: vec![folder], active: 0, bounds: None });
+    }
+
+    pub fn playback_volume(&self) -> Volume {
+        Volume { level: self.volume, muted: self.muted }
+    }
+
+    /// Returns true when the stored volume changed.
+    pub fn set_playback_volume(&mut self, volume: Volume) -> bool {
+        let changed = self.playback_volume() != volume;
+        self.volume = volume.level.clamp(0.0, 1.0);
+        self.muted = volume.muted;
+        changed
     }
 
     pub fn folder_settings(&self, folder: &Path) -> FolderSettings {
@@ -266,6 +285,31 @@ mod tests {
         cfg.save(&path).unwrap();
         assert!(!path.with_file_name("config.json.tmp").exists());
         assert_eq!(Config::load(&path), cfg);
+    }
+
+    #[test]
+    fn volume_round_trips_and_an_old_config_gets_the_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"layout":"Bento"}"#).unwrap();
+        let old = Config::load(&path);
+        assert_eq!(old.playback_volume(), Volume { level: 1.0, muted: false });
+
+        let mut cfg = Config::default();
+        assert!(cfg.set_playback_volume(Volume { level: 0.25, muted: true }));
+        assert!(!cfg.set_playback_volume(Volume { level: 0.25, muted: true }));
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).playback_volume(), Volume { level: 0.25, muted: true });
+    }
+
+    #[test]
+    fn an_absurd_stored_volume_is_clamped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"volume":7.5}"#).unwrap();
+        assert_eq!(Config::load(&path).volume, 1.0);
+        std::fs::write(&path, r#"{"volume":-2}"#).unwrap();
+        assert_eq!(Config::load(&path).volume, 0.0);
     }
 
     #[test]

@@ -44,12 +44,17 @@ erreur. Le résultat est `installer/Output/image-moz-setup-<version>.exe`
     dossier ouvert (argument `%V`) ;
   - `SystemFileAssociations\.<ext>\shell\ImageMoz` pour `png`, `jpg`, `jpeg`,
     `webp`, `bmp`, `gif`, `tif`, `tiff`, `exr`, `hdr`, `glb`, `gltf`, `obj`,
-    `stl`, `3mf`, `blend`, `svg`, `psd`, `heic`, `heif` et `avif` (argument `%1`).
+    `stl`, `3mf`, `blend`, `svg`, `psd`, `heic`, `heif`, `avif`,
+    `mp4`, `mov`, `webm`, `mkv`, `wav`, `mp3` et `ogg` (argument `%1`).
 
 Sous Windows 11, ces entrées apparaissent sous « Afficher plus d'options ».
 L'application par défaut des images n'est pas modifiée. Si les formats
 supportés changent (`src/formats.rs`), mettre à jour la liste dans
 `installer/image-moz.iss`.
+
+Image Moz utilise Windows Media Foundation. Les éditions N de Windows ne
+l'incluent pas : il faut y installer le « Media Feature Pack », sinon l'app ne
+démarre pas.
 
 ## Désinstaller
 

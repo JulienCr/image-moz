@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
+use std::time::Duration;
 
 use image::{ImageFormat, ImageReader, Rgba32FImage, RgbaImage};
 
@@ -8,6 +9,7 @@ use crate::blend::{self, BlendError};
 use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
+use crate::media::reader as media;
 use crate::{openexr, photoshop, svg, wic};
 
 const EXTENSIONS: &[&str] = &[
@@ -15,18 +17,23 @@ const EXTENSIONS: &[&str] = &[
     "heif", "avif",
 ];
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "stl", "3mf"];
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
+const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
     Image,
     Model,
     Blend,
+    Video,
+    Audio,
 }
 
-/// A decoded file; `triangles` is set for 3D models only.
+/// A decoded file; `triangles` is set for 3D models, `duration` for audio and video.
 pub struct Decoded {
     pub image: RgbaImage,
     pub triangles: Option<u32>,
+    pub duration: Option<Duration>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -55,6 +62,8 @@ pub enum DecodeError {
     Wic(String),
     #[error("Codec manquant : installez « {0} » depuis le Microsoft Store")]
     MissingCodec(&'static str),
+    #[error("{0}")]
+    Media(String),
     #[error("no embedded preview")]
     NoPreview,
 }
@@ -83,6 +92,10 @@ pub fn kind(path: &Path) -> Option<MediaKind> {
         Some(MediaKind::Model)
     } else if ext == "blend" {
         Some(MediaKind::Blend)
+    } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaKind::Video)
+    } else if AUDIO_EXTENSIONS.contains(&ext.as_str()) {
+        Some(MediaKind::Audio)
     } else {
         None
     }
@@ -101,15 +114,24 @@ pub fn badge(path: &Path) -> Option<&'static str> {
         "stl" => Some("STL"),
         "3mf" => Some("3MF"),
         "blend" => Some("BLEND"),
+        "mp4" => Some("MP4"),
+        "mov" => Some("MOV"),
+        "webm" => Some("WEBM"),
+        "mkv" => Some("MKV"),
+        "wav" => Some("WAV"),
+        "mp3" => Some("MP3"),
+        "ogg" => Some("OGG"),
         _ => None,
     }
 }
 
-/// Header-only size; models are reported at their render size without being read.
+/// Header-only size; models and audio are reported at their render size without being read.
 pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
     match kind(path) {
         Some(MediaKind::Model) => Ok((MODEL_RENDER_SIZE, MODEL_RENDER_SIZE)),
         Some(MediaKind::Blend) => Ok(blend_thumbnail(path)?.dimensions()),
+        Some(MediaKind::Audio) => Ok(media::WAVEFORM_SIZE),
+        Some(MediaKind::Video) => media::video_dimensions(path),
         _ => {
             let head = read_head(path)?;
             match source(path, &head) {
@@ -130,7 +152,7 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
 }
 
 pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
-    let still = |image| Decoded { image, triangles: None };
+    let still = |image| Decoded { image, triangles: None, duration: None };
     match kind(path) {
         None => Err(DecodeError::Unsupported),
         Some(MediaKind::Model) => {
@@ -140,7 +162,15 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
             };
             let gpu = Offscreen::shared().map_err(DecodeError::Gpu)?;
             let image = gpu.render(&scene, MODEL_RENDER_SIZE).map_err(DecodeError::Gpu)?;
-            Ok(Decoded { image, triangles: Some(scene.triangle_count()) })
+            Ok(Decoded { image, triangles: Some(scene.triangle_count()), duration: None })
+        }
+        Some(MediaKind::Video) => {
+            let (image, duration) = media::video_frame(path)?;
+            Ok(Decoded { image, triangles: None, duration })
+        }
+        Some(MediaKind::Audio) => {
+            let (image, duration) = media::waveform(path)?;
+            Ok(Decoded { image, triangles: None, duration })
         }
         Some(MediaKind::Blend) => Ok(still(blend_thumbnail(path)?)),
         Some(MediaKind::Image) => {
@@ -233,7 +263,8 @@ mod tests {
         for ok in [
             "a.png", "a.JPG", "a.jpeg", "a.webp", "a.bmp", "a.gif", "a.tif", "a.tiff", "a.exr",
             "a.hdr", "a.glb", "a.GLTF", "a.obj", "a.stl", "a.3mf", "a.blend", "a.svg", "a.PSD",
-            "a.heic", "a.heif", "a.avif",
+            "a.heic", "a.heif", "a.avif", "a.mp4", "a.MOV", "a.webm", "a.mkv", "a.wav", "a.mp3",
+            "a.ogg",
         ] {
             assert!(is_supported(Path::new(ok)), "{ok}");
         }
@@ -295,6 +326,51 @@ mod tests {
         assert_eq!(badge(Path::new("a.blend")), Some("BLEND"));
         assert_eq!(badge(Path::new("a.3mf")), Some("3MF"));
         assert_eq!(badge(Path::new("a.png")), None);
+        let badges: Vec<_> = ["a.mp4", "a.mov", "a.webm", "a.mkv", "a.wav", "a.mp3", "a.ogg"]
+            .iter()
+            .map(|name| badge(Path::new(name)).unwrap())
+            .collect();
+        assert_eq!(badges, ["MP4", "MOV", "WEBM", "MKV", "WAV", "MP3", "OGG"]);
+        assert_eq!(kind(Path::new("a.mkv")), Some(MediaKind::Video));
+        assert_eq!(kind(Path::new("a.ogg")), Some(MediaKind::Audio));
+    }
+
+    fn media_fixture(name: &str) -> std::path::PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media").join(name)
+    }
+
+    #[test]
+    fn decode_video_returns_a_frame_and_the_duration() {
+        let path = media_fixture("h264_aac.mp4");
+        assert_eq!(dimensions(&path).unwrap(), (160, 90));
+        let decoded = decode(&path).unwrap();
+        assert_eq!(decoded.image.dimensions(), (160, 90));
+        assert!(is_close(decoded.image.get_pixel(40, 60), RED, 60));
+        assert!(is_close(decoded.image.get_pixel(120, 60), BLUE, 60));
+        let seconds = decoded.duration.unwrap().as_secs_f32();
+        assert!((0.9..1.2).contains(&seconds), "{seconds}");
+        assert_eq!(decoded.triangles, None);
+    }
+
+    #[test]
+    fn decode_audio_returns_a_waveform_and_dimensions_skip_reading() {
+        assert_eq!(dimensions(Path::new("missing.mp3")).unwrap(), media::WAVEFORM_SIZE);
+        let decoded = decode(&media_fixture("tone.ogg")).unwrap();
+        assert_eq!(decoded.image.dimensions(), media::WAVEFORM_SIZE);
+        assert!(decoded.duration.is_some());
+    }
+
+    #[test]
+    fn corrupt_video_is_a_media_error_in_french() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp4");
+        std::fs::write(&path, b"not a video at all, only text").unwrap();
+        for result in [decode(&path).map(|_| ()), dimensions(&path).map(|_| ())] {
+            match result {
+                Err(DecodeError::Media(message)) => assert!(message.contains("illisible"), "{message}"),
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
     }
 
     #[test]

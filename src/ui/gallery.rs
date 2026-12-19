@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -377,7 +378,7 @@ struct TileLook {
     /// Image opacity, 0 to 1, during the fade-in.
     fade: f32,
     placeholder: Placeholder,
-    badge: Option<&'static str>,
+    badge: Option<Cow<'static, str>>,
     hovered: bool,
     selected: bool,
     focused: bool,
@@ -407,7 +408,7 @@ fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
         painter.rect_filled(rect, radius, Color32::from_white_alpha(15));
         painter.rect_stroke(rect, radius, Stroke::new(1.0, Color32::from_white_alpha(89)), StrokeKind::Inside);
     }
-    if let Some(label) = look.badge {
+    if let Some(label) = &look.badge {
         draw_badge(painter, rect, label, p);
     }
     if look.pinned {
@@ -614,6 +615,7 @@ impl Thumbs {
                         entry.error = false;
                         entry.no_preview = false;
                         entry.triangles = thumb.triangles;
+                        entry.duration = thumb.duration;
                         Some(thumb.orig_dims)
                     }
                     ThumbOutcome::Dims(dims) => Some(*dims),
@@ -1082,7 +1084,7 @@ impl Gallery {
                 texture,
                 fade: ui.ctx().animate_bool_with_time(Id::new(("tile_fade", key)), texture.is_some(), FADE_SECS),
                 placeholder,
-                badge: formats::badge(path),
+                badge: status::badge_text(path, entry.and_then(|e| e.duration)),
                 hovered: response.hovered(),
                 selected: view.selection.contains(id),
                 focused: view.selection.focus() == Some(id),
@@ -1585,7 +1587,7 @@ mod tests {
             ThumbJob { path: e.path.clone(), key: key_for(&e.path, e.mtime, e.size) }
         });
         let keys = jobs.clone().map(|j| j.key);
-        let stale = crate::thumbs::Thumb { image: image::RgbaImage::new(2, 2), orig_dims: (40, 20), triangles: Some(1) };
+        let stale = crate::thumbs::Thumb { image: image::RgbaImage::new(2, 2), orig_dims: (40, 20), triangles: Some(1), duration: None };
         for key in keys {
             cache.put(key, &stale).unwrap();
         }

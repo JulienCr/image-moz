@@ -16,14 +16,16 @@ use crate::formats::{self, DecodeError};
 use crate::geometry::{self, BarGeometry, Fitted, PxRect};
 use crate::instance::Primary;
 use crate::layout::{Dir, LayoutKind};
-use crate::library::Filter;
+use crate::library::{Entry, Filter};
 use crate::model::gpu::ModelRenderer;
 use crate::model::offscreen::build_renderer;
 use crate::platform;
+use crate::preview::{self, PreviewState};
 use crate::scratchpads::{self, CACHE_FILE, ScanRequest};
 use crate::tab::{FolderIssue, OpenTarget, SCRATCHPADS_ROOT, Tab, WindowState, absolute, wake};
 use crate::ui::gallery::{self, Thumbs};
 use crate::ui::empty;
+use crate::ui::media_bar;
 use crate::ui::preview_view;
 use crate::ui::scratchpads as scratchpads_ui;
 use crate::ui::status::{self, StatusInfo};
@@ -84,15 +86,23 @@ enum KeyAction {
     OpenWindow,
 }
 
+#[derive(Debug, PartialEq)]
 enum PreviewAction {
     Close,
     Step(isize),
     Refit,
     ToggleUp,
+    TogglePlay,
+    /// Seconds to move by, negative to go back.
+    Seek(i64),
+    ToggleMute,
     CopyFiles,
     CopyPaths,
     Detach,
 }
+
+/// How far `Maj` + `←` / `→` move a video or sound.
+const SEEK_SECONDS: i64 = 5;
 
 #[derive(Debug, PartialEq, Eq)]
 enum TabShortcut {
@@ -108,6 +118,75 @@ fn fresh_press(input: &egui::InputState, key: Key) -> bool {
         .events
         .iter()
         .any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key))
+}
+
+/// What a key press asks of a preview, in a window or detached.
+///
+/// `media` is true while a video or sound is playing: it takes `Espace`, `Maj` + arrows and `M`.
+fn preview_action(i: &mut egui::InputState, media: bool, detachable: bool) -> Option<PreviewAction> {
+    let m = i.modifiers;
+    if m.command {
+        let fresh_space = fresh_press(i, Key::Space);
+        if detachable && !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
+            return Some(PreviewAction::Detach);
+        }
+        // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
+        let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+        if m.shift || !copy {
+            return None;
+        }
+        return Some(if m.alt { PreviewAction::CopyPaths } else { PreviewAction::CopyFiles });
+    }
+    if media && m.shift && !m.alt {
+        return if i.consume_key(Modifiers::SHIFT, Key::ArrowLeft) {
+            Some(PreviewAction::Seek(-SEEK_SECONDS))
+        } else if i.consume_key(Modifiers::SHIFT, Key::ArrowRight) {
+            Some(PreviewAction::Seek(SEEK_SECONDS))
+        } else {
+            None
+        };
+    }
+    if m.any() {
+        return None;
+    }
+    let none = Modifiers::NONE;
+    let fresh_space = fresh_press(i, Key::Space);
+    let space = i.consume_key(none, Key::Space) && fresh_space;
+    if i.consume_key(none, Key::Escape) || (space && !media) {
+        Some(PreviewAction::Close)
+    } else if space {
+        Some(PreviewAction::TogglePlay)
+    } else if i.consume_key(none, Key::ArrowLeft) {
+        Some(PreviewAction::Step(-1))
+    } else if i.consume_key(none, Key::ArrowRight) {
+        Some(PreviewAction::Step(1))
+    } else if i.key_pressed(Key::Num0) {
+        Some(PreviewAction::Refit)
+    } else if i.key_pressed(Key::U) && fresh_press(i, Key::U) {
+        Some(PreviewAction::ToggleUp)
+    } else if media && i.key_pressed(Key::M) && fresh_press(i, Key::M) {
+        Some(PreviewAction::ToggleMute)
+    } else {
+        None
+    }
+}
+
+/// The actions that only touch what is previewed.
+fn apply_to_preview(preview: &mut PreviewState, action: PreviewAction) {
+    match action {
+        PreviewAction::Refit => match &mut preview.model {
+            Some(model) => model.reset(),
+            None => preview.fitted = true,
+        },
+        PreviewAction::ToggleUp => {
+            if let Some(model) = &mut preview.model {
+                model.toggle_up();
+            }
+        }
+        PreviewAction::TogglePlay => preview.toggle_play(),
+        PreviewAction::Seek(seconds) => preview.seek_by(seconds),
+        _ => {}
+    }
 }
 
 fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
@@ -725,6 +804,9 @@ impl ImageMozApp {
         }
         changes.extend(self.windows.settle());
         self.apply_changes(ctx, changes);
+        for window in self.windows.iter_mut() {
+            window.state.tabs.iter_mut().for_each(Tab::pause_when_hidden);
+        }
         let visible: HashSet<u64> =
             self.windows.iter().filter_map(|w| w.state.active_tab()).map(|t| t.gallery.id()).collect();
         self.thumbs.retain_galleries(|id| visible.contains(&id));
@@ -907,62 +989,27 @@ impl ImageMozApp {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
-        let action = ctx.input_mut(|i| {
-            let m = i.modifiers;
-            if m.command {
-                let fresh_space = fresh_press(i, Key::Space);
-                if !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
-                    return Some(PreviewAction::Detach);
-                }
-                let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-                if m.shift || !copy {
-                    return None;
-                }
-                return Some(if m.alt { PreviewAction::CopyPaths } else { PreviewAction::CopyFiles });
-            }
-            if m.any() {
-                return None;
-            }
-            let none = egui::Modifiers::NONE;
-            let fresh_space = fresh_press(i, Key::Space);
-            let space = i.consume_key(none, Key::Space) && fresh_space;
-            if i.consume_key(none, Key::Escape) || space {
-                Some(PreviewAction::Close)
-            } else if i.consume_key(none, Key::ArrowLeft) {
-                Some(PreviewAction::Step(-1))
-            } else if i.consume_key(none, Key::ArrowRight) {
-                Some(PreviewAction::Step(1))
-            } else if i.key_pressed(Key::Num0) {
-                Some(PreviewAction::Refit)
-            } else if i.key_pressed(Key::U) && fresh_press(i, Key::U) {
-                Some(PreviewAction::ToggleUp)
-            } else {
-                None
-            }
-        });
-        match action {
+        let media = self
+            .windows
+            .state(self.cur)
+            .active_tab()
+            .and_then(|t| t.preview.as_ref())
+            .is_some_and(PreviewState::has_player);
+        match ctx.input_mut(|i| preview_action(i, media, true)) {
             Some(PreviewAction::CopyFiles) => self.copy_files(ctx),
             Some(PreviewAction::CopyPaths) => self.copy_paths(ctx),
             Some(PreviewAction::Detach) => self.open_viewer(ctx),
+            Some(PreviewAction::ToggleMute) => self.toggle_mute(),
             Some(action) => {
                 let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() else { return };
                 match action {
                     PreviewAction::Close => tab.preview = None,
                     PreviewAction::Step(delta) => tab.step_preview(ctx, delta),
-                    PreviewAction::Refit => {
+                    action => {
                         if let Some(preview) = &mut tab.preview {
-                            match &mut preview.model {
-                                Some(model) => model.reset(),
-                                None => preview.fitted = true,
-                            }
+                            apply_to_preview(preview, action);
                         }
                     }
-                    PreviewAction::ToggleUp => {
-                        if let Some(model) = tab.preview.as_mut().and_then(|p| p.model.as_mut()) {
-                            model.toggle_up();
-                        }
-                    }
-                    PreviewAction::CopyFiles | PreviewAction::CopyPaths | PreviewAction::Detach => {}
                 }
             }
             None => {}
@@ -979,8 +1026,13 @@ impl ImageMozApp {
             .iter()
             .map(|path| (absolute(path), tab.library.get(path).map_or_else(String::new, |e| e.rel_dir.clone())))
             .collect();
-        let Some(viewer) = Viewer::open(ctx, files, index) else { return };
-        tab.preview = None;
+        // Dropped before the viewer opens, so that the file is never played twice.
+        let previous = tab.preview.take();
+        let Some(viewer) = Viewer::open(ctx, files, index) else {
+            tab.preview = previous;
+            return;
+        };
+        drop(previous);
         let fitted = self.viewer_placement();
         self.windows.add_viewer(viewer, fitted);
         ctx.request_repaint();
@@ -1005,57 +1057,38 @@ impl ImageMozApp {
     }
 
     fn handle_viewer_keys(&mut self, ctx: &Context) {
-        let action = ctx.input_mut(|i| {
-            let m = i.modifiers;
-            if m.command {
-                let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-                if m.shift || !copy {
-                    return None;
-                }
-                return Some(if m.alt { PreviewAction::CopyPaths } else { PreviewAction::CopyFiles });
-            }
-            if m.any() {
-                return None;
-            }
-            let none = egui::Modifiers::NONE;
-            let fresh_space = fresh_press(i, Key::Space);
-            let space = i.consume_key(none, Key::Space) && fresh_space;
-            if i.consume_key(none, Key::Escape) || space {
-                Some(PreviewAction::Close)
-            } else if i.consume_key(none, Key::ArrowLeft) {
-                Some(PreviewAction::Step(-1))
-            } else if i.consume_key(none, Key::ArrowRight) {
-                Some(PreviewAction::Step(1))
-            } else if i.key_pressed(Key::Num0) {
-                Some(PreviewAction::Refit)
-            } else if i.key_pressed(Key::U) && fresh_press(i, Key::U) {
-                Some(PreviewAction::ToggleUp)
-            } else {
-                None
-            }
-        });
-        let Some(action) = action else { return };
+        let media = self
+            .windows
+            .get(self.cur)
+            .and_then(|w| w.viewer.as_ref())
+            .is_some_and(|v| v.preview.has_player());
+        let Some(action) = ctx.input_mut(|i| preview_action(i, media, false)) else { return };
         match action {
             PreviewAction::CopyFiles => self.copy_files(ctx),
             PreviewAction::CopyPaths => self.copy_paths(ctx),
             PreviewAction::Close => self.close_current(ctx),
+            PreviewAction::ToggleMute => self.toggle_mute(),
+            PreviewAction::Step(delta) => {
+                if let Some(viewer) = self.windows.get_mut(self.cur).and_then(|w| w.viewer.as_mut()) {
+                    viewer.step(ctx, delta);
+                }
+            }
             action => {
-                let Some(viewer) = self.windows.get_mut(self.cur).and_then(|w| w.viewer.as_mut()) else { return };
-                match action {
-                    PreviewAction::Step(delta) => viewer.step(ctx, delta),
-                    PreviewAction::Refit => match &mut viewer.preview.model {
-                        Some(model) => model.reset(),
-                        None => viewer.preview.fitted = true,
-                    },
-                    PreviewAction::ToggleUp => {
-                        if let Some(model) = &mut viewer.preview.model {
-                            model.toggle_up();
-                        }
-                    }
-                    _ => {}
+                if let Some(viewer) = self.windows.get_mut(self.cur).and_then(|w| w.viewer.as_mut()) {
+                    apply_to_preview(&mut viewer.preview, action);
                 }
             }
         }
+    }
+
+    fn remember_volume(&mut self, volume: crate::media::Volume) {
+        if self.config.set_playback_volume(volume) {
+            self.touch_config();
+        }
+    }
+
+    fn toggle_mute(&mut self) {
+        self.remember_volume(media_bar::toggle_mute(self.config.playback_volume()));
     }
 
     /// The whole UI of a viewer window: the preview, and a status line only while it has a message.
@@ -1080,6 +1113,7 @@ impl ImageMozApp {
                 .show(ui, |ui| status::show(ui, &info));
         }
         let gpu = self.render_state.as_ref().zip(self.model_renderer.as_ref());
+        let volume = self.config.playback_volume();
         let Some(window) = self.windows.get_mut(id) else { return };
         let Some(viewer) = window.viewer.as_mut() else { return };
         viewer.refresh(&ctx);
@@ -1093,6 +1127,7 @@ impl ImageMozApp {
         let nav = egui::CentralPanel::default()
             .frame(frame)
             .show(ui, |ui| {
+                viewer.preview.set_volume(volume);
                 viewer.preview.poll(&ctx);
                 preview_view::show(ui, &mut viewer.preview, None, gpu, &info)
             })
@@ -1101,6 +1136,7 @@ impl ImageMozApp {
             Some(preview_view::Nav::Close) => self.close_current(&ctx),
             Some(preview_view::Nav::Step(delta)) => viewer.step(&ctx, delta),
             Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, vec![absolute(&viewer.preview.path)])),
+            Some(preview_view::Nav::Volume(volume)) => self.remember_volume(volume),
             None => {}
         }
     }
@@ -1147,32 +1183,22 @@ impl ImageMozApp {
         if files.is_empty() {
             return;
         }
-        let focus = match viewer.map(|v| &v.preview).or_else(|| tab?.preview.as_ref()) {
-            Some(preview) => {
-                let bitmap = match &preview.model {
-                    Some(model) => model.snapshot(),
-                    None => preview.decoded_for(&preview.path).map(|img| (*img).clone()),
-                };
-                if bitmap.is_some() {
-                    self.finish_copy(ctx, self.cur, files, bitmap);
-                    return;
-                }
-                Some(preview.path.clone())
+        let focus = tab.and_then(|tab| tab.focus_id().map(|i| tab.gallery.order()[i].clone()));
+        let preview = viewer.map(|v| &v.preview).or_else(|| tab?.preview.as_ref());
+        match copy_bitmap(preview, focus) {
+            CopyBitmap::Ready(bitmap) => self.finish_copy(ctx, self.cur, files, Some(bitmap)),
+            CopyBitmap::None => self.finish_copy(ctx, self.cur, files, None),
+            CopyBitmap::Decode(focus) => {
+                let (tx, rx) = crossbeam_channel::bounded(1);
+                let wake = wake(ctx);
+                std::thread::spawn(move || {
+                    let _ = tx.send(formats::decode(&focus).map(|d| d.image));
+                    wake();
+                });
+                self.pending_copy = Some(PendingCopy { window: self.cur, files, decoded: rx });
+                self.notify(ctx, self.cur, "Copie en cours…".to_string());
             }
-            None => tab.and_then(|tab| tab.focus_id().map(|i| tab.gallery.order()[i].clone())),
-        };
-        let Some(focus) = focus else {
-            self.finish_copy(ctx, self.cur, files, None);
-            return;
-        };
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        let wake = wake(ctx);
-        std::thread::spawn(move || {
-            let _ = tx.send(formats::decode(&focus).map(|d| d.image));
-            wake();
-        });
-        self.pending_copy = Some(PendingCopy { window: self.cur, files, decoded: rx });
-        self.notify(ctx, self.cur, "Copie en cours…".to_string());
+        }
     }
 
     fn poll_copy(&mut self, ctx: &Context) {
@@ -1311,9 +1337,42 @@ impl ImageMozApp {
     }
 }
 
+/// The bitmap that goes on the clipboard next to the files.
+enum CopyBitmap {
+    None,
+    Ready(RgbaImage),
+    /// Not available yet: decode this file.
+    Decode(PathBuf),
+}
+
+/// Videos and sounds travel as files only: a pasted frame or waveform would replace the media itself.
+fn copy_bitmap(preview: Option<&PreviewState>, focus: Option<PathBuf>) -> CopyBitmap {
+    let Some(preview) = preview else {
+        return match focus {
+            Some(path) if !preview::is_media(&path) => CopyBitmap::Decode(path),
+            _ => CopyBitmap::None,
+        };
+    };
+    if preview::is_media(&preview.path) {
+        return CopyBitmap::None;
+    }
+    let bitmap = match &preview.model {
+        Some(model) => model.snapshot(),
+        None => preview.decoded_for(&preview.path).map(|img| (*img).clone()),
+    };
+    bitmap.map_or_else(|| CopyBitmap::Decode(preview.path.clone()), CopyBitmap::Ready)
+}
+
+/// `entry` with the length the player reports, which is known before the thumbnail's.
+fn with_player_length(entry: &Entry, preview: &PreviewState) -> Entry {
+    let mut entry = entry.clone();
+    entry.duration = preview.duration().or(entry.duration);
+    entry
+}
+
 fn preview_info(tab: &Tab) -> Option<preview_view::Info> {
     let preview = tab.preview.as_ref()?;
-    let entry = tab.library.get(&preview.path)?;
+    let entry = &with_player_length(tab.library.get(&preview.path)?, preview);
     Some(preview_view::Info {
         name: entry.name.clone(),
         meta: [status::dims_text(entry), status::format_size(entry.size)]
@@ -1333,6 +1392,7 @@ fn viewer_info(viewer: &Viewer) -> preview_view::Info {
     let entry = viewer.entry.clone().map(|mut entry| {
         entry.dims = viewer.preview.display_size.map(|s| (s.x as u32, s.y as u32));
         entry.triangles = viewer.preview.model.as_ref().map(|m| m.triangle_count());
+        entry.duration = viewer.preview.duration();
         entry
     });
     let entry = entry.as_ref();
@@ -1453,7 +1513,7 @@ impl ImageMozApp {
         }
         self.sync_title(&ctx, id);
         if let Some(tab) = self.windows.state_mut(id).active_tab_mut() {
-            tab.sync_preview();
+            tab.sync_preview(&ctx);
         }
 
         let drag_view = DragView {
@@ -1553,10 +1613,12 @@ impl ImageMozApp {
                 let gpu = self.render_state.as_ref().zip(self.model_renderer.as_ref());
                 let frame = Frame::NONE.fill(theme::palette(&ctx).preview_bg);
                 let info = preview_info(tab);
+                let volume = self.config.playback_volume();
                 let nav = egui::CentralPanel::default()
                     .frame(frame)
                     .show(ui, |ui| {
                         let (preview, info) = (tab.preview.as_mut()?, info?);
+                        preview.set_volume(volume);
                         preview.poll(&ctx);
                         preview_view::show(ui, preview, thumb.as_ref(), gpu, &info)
                     })
@@ -1565,6 +1627,9 @@ impl ImageMozApp {
                     Some(preview_view::Nav::Close) => tab.preview = None,
                     Some(preview_view::Nav::Step(delta)) => tab.step_preview(&ctx, delta),
                     Some(preview_view::Nav::DragFile) => self.drag_out = Some((id, tab.selected_paths())),
+                    Some(preview_view::Nav::Volume(volume)) => {
+                        self.config_dirty |= self.config.set_playback_volume(volume);
+                    }
                     None => {}
                 }
             }
@@ -1709,6 +1774,95 @@ mod tests {
     }
 
     /// What the shortcut parser makes of one key press with Ctrl (and optionally Shift) held.
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// The action of `key` pressed once with `modifiers`, as `media` and `detachable` previews see it.
+    fn action_for(key: Key, modifiers: Modifiers, media: bool, detachable: bool) -> Option<PreviewAction> {
+        let ctx = Context::default();
+        let raw = egui::RawInput { events: vec![key_event(key, modifiers)], modifiers, ..Default::default() };
+        let mut action = None;
+        let _ = ctx.run_ui(raw, |ui| action = ui.ctx().input_mut(|i| preview_action(i, media, detachable)));
+        action
+    }
+
+    #[test]
+    fn space_closes_an_image_and_plays_a_media() {
+        let none = Modifiers::NONE;
+        for media in [false, true] {
+            assert_eq!(action_for(Key::Escape, none, media, true), Some(PreviewAction::Close));
+            assert_eq!(action_for(Key::ArrowLeft, none, media, true), Some(PreviewAction::Step(-1)));
+            assert_eq!(action_for(Key::ArrowRight, none, media, false), Some(PreviewAction::Step(1)));
+            assert_eq!(action_for(Key::Num0, none, media, true), Some(PreviewAction::Refit));
+        }
+        assert_eq!(action_for(Key::Space, none, false, true), Some(PreviewAction::Close));
+        assert_eq!(action_for(Key::Space, none, true, true), Some(PreviewAction::TogglePlay));
+        assert_eq!(action_for(Key::Space, none, true, false), Some(PreviewAction::TogglePlay));
+    }
+
+    #[test]
+    fn seeking_and_muting_belong_to_media_only() {
+        let (none, shift) = (Modifiers::NONE, Modifiers::SHIFT);
+        assert_eq!(action_for(Key::ArrowLeft, shift, true, true), Some(PreviewAction::Seek(-5)));
+        assert_eq!(action_for(Key::ArrowRight, shift, true, false), Some(PreviewAction::Seek(5)));
+        assert_eq!(action_for(Key::M, none, true, true), Some(PreviewAction::ToggleMute));
+        for key in [Key::ArrowLeft, Key::ArrowRight] {
+            assert_eq!(action_for(key, shift, false, true), None, "images do not seek");
+        }
+        assert_eq!(action_for(Key::M, none, false, true), None);
+        assert_eq!(action_for(Key::U, none, true, true), Some(PreviewAction::ToggleUp));
+    }
+
+    #[test]
+    fn only_a_window_preview_detaches_with_ctrl_space() {
+        let ctrl = Modifiers::COMMAND;
+        for media in [false, true] {
+            assert_eq!(action_for(Key::Space, ctrl, media, true), Some(PreviewAction::Detach));
+            assert_eq!(action_for(Key::Space, ctrl, media, false), None);
+        }
+    }
+
+    #[test]
+    fn a_held_space_does_not_toggle_playback() {
+        let ctx = Context::default();
+        let actions: Vec<_> = (0..2)
+            .map(|_| {
+                let raw = egui::RawInput { events: vec![space_down()], ..Default::default() };
+                let mut action = None;
+                let _ = ctx.run_ui(raw, |ui| action = ui.ctx().input_mut(|i| preview_action(i, true, true)));
+                action
+            })
+            .collect();
+        assert_eq!(actions, [Some(PreviewAction::TogglePlay), None]);
+    }
+
+    fn preview_of(name: &str) -> PreviewState {
+        PreviewState::open(&Context::default(), 0, PathBuf::from(name), None)
+    }
+
+    #[test]
+    fn a_video_or_sound_is_copied_as_a_file_without_decoding_anything() {
+        for name in ["a.mp4", "a.mkv", "a.mp3", "a.wav"] {
+            assert!(matches!(copy_bitmap(None, Some(PathBuf::from(name))), CopyBitmap::None), "{name} from the gallery");
+            assert!(matches!(copy_bitmap(Some(&preview_of(name)), None), CopyBitmap::None), "{name} from the preview");
+        }
+        assert!(matches!(copy_bitmap(None, Some(PathBuf::from("a.png"))), CopyBitmap::Decode(_)));
+        assert!(matches!(copy_bitmap(Some(&preview_of("a.png")), None), CopyBitmap::Decode(_)));
+        assert!(matches!(copy_bitmap(None, None), CopyBitmap::None));
+    }
+
+    #[test]
+    fn a_sound_never_shows_its_synthetic_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.mp3");
+        std::fs::write(&path, b"x").unwrap();
+        let mut viewer = Viewer::open(&Context::default(), vec![(path, String::new())], 0).unwrap();
+        viewer.preview.display_size = Some(vec2(1024.0, 512.0));
+        let info = viewer_info(&viewer);
+        assert!(!info.meta.contains("1024") && !info.meta.contains('×'), "{}", info.meta);
+    }
+
     fn shortcut_for(key: Key, shift: bool, plain: bool) -> Option<TabShortcut> {
         let modifiers = if plain {
             Modifiers::NONE
