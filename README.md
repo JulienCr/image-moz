@@ -1,97 +1,98 @@
 <p align="center">
-  <img src="assets/icon-256.png" alt="Icône d'Image Moz" width="128">
+  <img src="assets/icon-256.png" alt="Image Moz icon" width="128">
 </p>
 
 # Image Moz
 
 [![CI](https://github.com/JulienCr/image-moz/actions/workflows/ci.yml/badge.svg)](https://github.com/JulienCr/image-moz/actions/workflows/ci.yml)
 
-Visionneuse de dossiers pour Windows. Ouvrez un dossier : ses images, modèles 3D,
-vidéos et sons s'affichent en grille, et la grille se met à jour dès qu'un fichier
-arrive, change ou disparaît. Le besoin de départ : suivre en direct le dossier où
-Blender, un script ou un agent dépose ses rendus.
+A folder viewer for Windows. Open a folder and its images, 3D models, videos and
+sounds show up in a grid, which updates as soon as a file is added, changed or
+removed. It was built to watch the folder where Blender, a script or an agent
+drops its renders.
 
-L'application est en lecture seule : elle ne supprime et ne renomme aucun fichier.
+The app is read-only: it never deletes or renames a file. Its interface is in French.
 
-## Fonctions
+## Features
 
-- Trois dispositions : grille, lignes justifiées (à la Flickr) et mosaïque bento.
-- Onglets détachables, plusieurs fenêtres, session restaurée au lancement.
-- Mode récursif, avec une section repliable par sous-dossier.
-- Filtres par nom, par type et sur les fichiers du jour.
-- Aperçu plein cadre avec zoom, ou visualiseur dans une fenêtre à part.
-- Orbite autour des modèles 3D, lecture des vidéos et des sons.
-- Copie vers l'Explorateur, Discord ou Claude, par `Ctrl+C` ou glisser-déposer.
-- Dossiers WSL pris en charge, sondés toutes les 2 secondes.
-- Onglet Scratchpads : les dossiers de travail de Claude Code, reliés à leur session.
+- Three layouts: grid, justified rows (Flickr style) and bento mosaic.
+- Detachable tabs, multiple windows, session restored at launch.
+- Recursive mode, with one collapsible section per subfolder.
+- Filters by name, by type and for today's files.
+- Full-window preview with zoom, or a viewer in its own window.
+- Orbit around 3D models, play videos and sounds.
+- Copy to Explorer, Discord or Claude with `Ctrl+C` or drag and drop.
+- WSL folders are supported, polled every 2 seconds.
+- Scratchpads tab: Claude Code's working folders, linked to their sessions.
 
 ## Formats
 
 | Type | Formats |
 |---|---|
-| Images | PNG, JPEG, WebP, BMP, GIF (première image), TIFF, EXR, HDR, SVG, PSD, HEIC, HEIF, AVIF |
-| Modèles 3D | GLB, glTF, OBJ, STL, 3MF, `.blend` (vignette embarquée) |
-| Vidéo | MP4, MOV, WebM, MKV |
+| Images | PNG, JPEG, WebP, BMP, GIF (first frame), TIFF, EXR, HDR, SVG, PSD, HEIC, HEIF, AVIF |
+| 3D models | GLB, glTF, OBJ, STL, 3MF, `.blend` (embedded thumbnail) |
+| Video | MP4, MOV, WebM, MKV |
 | Audio | WAV, MP3, OGG |
 
-HEIC, AVIF, H.265 et AV1 passent par les codecs de Windows. S'il en manque un, le
-message d'erreur nomme l'extension à installer depuis le Microsoft Store.
+HEIC, AVIF, H.265 and AV1 rely on Windows codecs. If one is missing, the error
+message names the extension to install from the Microsoft Store.
 
-## Installer
+## Install
 
-Téléchargez `image-moz-setup-<version>.exe` depuis la
-[page des versions](https://github.com/JulienCr/image-moz/releases). L'installeur
-demande les droits administrateur et ajoute :
+Download `image-moz-setup-<version>.exe` from the
+[releases page](https://github.com/JulienCr/image-moz/releases). The installer asks
+for administrator rights and adds:
 
-- un raccourci dans le menu Démarrer ;
-- l'entrée « Ouvrir dans Image Moz » au clic droit (sous « Afficher plus
-  d'options » avec Windows 11) ;
-- la commande `moz` dans le `PATH`.
+- a Start menu shortcut;
+- an "Ouvrir dans Image Moz" (open in Image Moz) entry to the right-click menu,
+  under "Show more options" on Windows 11;
+- the `moz` command to the `PATH`.
 
-Les éditions N de Windows ont besoin du Media Feature Pack, sinon l'application ne
-démarre pas.
+Windows N editions need the Media Feature Pack, otherwise the app does not start.
 
-## Utiliser
+## Usage
 
 ```powershell
-moz              # ouvre le dossier courant
-moz D:\rendus    # ouvre un dossier
-moz rendu.png    # ouvre le dossier parent et sélectionne le fichier
+moz               # open the current folder
+moz D:\renders    # open a folder
+moz render.png    # open the parent folder and select the file
 ```
 
-`moz` fonctionne aussi depuis un shell WSL.
+`moz` also works from a WSL shell.
 
-| Entrée | Action |
+| Input | Action |
 |---|---|
-| `Espace` | aperçu plein cadre, ou lecture / pause d'un média |
-| `Ctrl+Espace` | visualiseur dans une fenêtre à part |
-| `1` `2` `3` | grille, lignes justifiées, bento |
-| `Ctrl+molette` | taille des tuiles |
-| `Ctrl+C` / `Ctrl+Alt+C` | copie les fichiers / leurs chemins |
-| `P` | épingle ou désépingle |
-| `Ctrl+T` / `Ctrl+W` | ouvre / ferme un onglet |
-| `Ctrl+Maj+S` | onglet Scratchpads |
-| `F5` | relit le dossier |
+| `Space` | full-window preview, or play / pause |
+| `Ctrl+Space` | viewer in its own window |
+| `1` `2` `3` | grid, justified rows, bento |
+| `Ctrl+wheel` | tile size |
+| `Ctrl+C` / `Ctrl+Alt+C` | copy the files / their paths |
+| `P` | pin or unpin |
+| `Ctrl+T` / `Ctrl+W` | open / close a tab |
+| `Ctrl+Shift+S` | Scratchpads tab |
+| `F5` | rescan the folder |
 
-La liste complète est dans la [spécification](docs/spec.md).
+The [specification](docs/spec.md) has the full list.
 
-## Développer
+## Development
 
-Il faut Windows et Rust avec la toolchain MSVC.
+You need Windows and Rust with the MSVC toolchain.
 
 ```powershell
-cargo run -- D:\rendus       # lance l'application sur un dossier
-cargo test                   # tests unitaires
-pwsh tests\e2e\run.ps1       # tests de bout en bout, prend la main sur la souris
-./installer/build.ps1        # installeur, demande Inno Setup 6
+cargo run -- D:\renders      # run the app on a folder
+cargo test                   # unit tests
+pwsh tests\e2e\run.ps1       # end-to-end tests, takes over the mouse
+./installer/build.ps1        # installer, needs Inno Setup 6
 ```
 
-La CI saute neuf tests audio et AVIF que ses machines ne savent pas exécuter : lancez
-`cargo test` en local avant de toucher à la lecture des médias.
+CI skips a few media tests that its machines cannot run: run `cargo test` locally
+before changing media playback or AVIF decoding.
 
-- [Spécification](docs/spec.md) : comportement attendu et décisions.
-- [Distribution](docs/distribution.md) : icône, installeur et publication d'une version.
-- [Tests de bout en bout](tests/e2e/README.md) : prérequis et diagnostic.
+These documents are in French:
 
-Les commits suivent [Conventional Commits](https://www.conventionalcommits.org/fr/) :
-release-please en déduit le numéro de version et le changelog.
+- [Specification](docs/spec.md): expected behaviour and decisions.
+- [Distribution](docs/distribution.md): icon, installer and publishing a version.
+- [End-to-end tests](tests/e2e/README.md): requirements and troubleshooting.
+
+Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
+release-please derives the version number and the changelog from them.
