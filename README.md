@@ -86,6 +86,9 @@ pwsh tests\e2e\run.ps1       # tests de bout en bout, prend la main sur la souri
 ./installer/build.ps1        # installeur, demande Inno Setup 6
 ```
 
+La CI saute neuf tests audio et AVIF que ses machines ne savent pas exécuter : lancez
+`cargo test` en local avant de toucher à la lecture des médias.
+
 - [Spécification](docs/spec.md) : comportement attendu et décisions.
 - [Distribution](docs/distribution.md) : icône, installeur et publication d'une version.
 - [Tests de bout en bout](tests/e2e/README.md) : prérequis et diagnostic.
