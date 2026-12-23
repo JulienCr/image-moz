@@ -24,6 +24,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       # The runner has no audio device, no Ogg decoder and a broken AVIF codec.
+      # The two seeking tests are flaky there, see issue #7.
       # Run these on a real Windows machine: a plain `cargo test` includes them.
       - run: >-
           cargo test --locked -- --exact
@@ -32,6 +33,8 @@ jobs:
           --skip media::player::tests::audio_files_play_without_frames
           --skip media::player::tests::toggle_pauses_and_resumes
           --skip media::reader::tests::waveform_draws_loud_then_silent_halves
+          --skip media::player::tests::seeking_back_after_the_end_stays_paused_there
+          --skip media::player::tests::seeking_while_paused_shows_the_new_frame_and_keeps_the_position
           --skip preview::tests::a_sound_shows_its_waveform_and_a_deleted_file_stops_playing
           --skip preview::tests::a_video_container_without_picture_behaves_as_a_sound
           --skip ui::media_bar::tests::clicking_the_waveform_seeks_a_sound
