@@ -7,6 +7,8 @@ l'application pour tous les utilisateurs de la machine.
 
 - Rust (toolchain MSVC) et `cargo`.
 - Inno Setup 6 (`C:\Program Files (x86)\Inno Setup 6\ISCC.exe`).
+- `cargo-about` (`cargo install cargo-about --features cli`), pour les licences
+  tierces.
 - ImageMagick 7 (`magick` dans le PATH), uniquement pour régénérer l'icône.
 
 ## Régénérer l'icône
@@ -33,6 +35,15 @@ avec ISCC. La version est lue dans `Cargo.toml`. Il s'arrête à la première
 erreur. Le résultat est `installer/Output/image-moz-setup-<version>.exe`
 (dossier ignoré par git).
 
+## Licences
+
+Image Moz est sous GPL-3.0 (`LICENSE`). `build.ps1` génère
+`target/THIRD-PARTY-LICENSES.txt` à partir des dépendances et des polices, et
+l'installeur copie les deux fichiers à côté de l'exe.
+
+Une dépendance dont la licence n'est pas listée dans `about.toml` fait échouer la
+construction : vérifier qu'elle est compatible avec la GPL-3.0 avant de l'ajouter.
+
 ## Publier une version
 
 release-please tient à jour une PR de release à chaque push sur `master`. Elle
@@ -49,7 +60,7 @@ General > « Allow GitHub Actions to create and approve pull requests »).
 
 ## Ce que l'installeur écrit
 
-- L'exe dans `C:\Program Files\Image Moz` (élévation UAC demandée), un
+- L'exe et les licences dans `C:\Program Files\Image Moz` (élévation UAC demandée), un
   raccourci dans le menu Démarrer et un désinstalleur.
 - Le menu contextuel « Ouvrir dans Image Moz » (avec l'icône de l'app), sous
   `HKLM\Software\Classes` :
