@@ -1,0 +1,14 @@
+Image Moz - third-party licences
+
+Image Moz is distributed under the GNU General Public License, version 3 (see LICENSE).
+It includes the components below, each under its own licence.
+{{#each licenses}}{{#unless (eq id "GPL-3.0-only")}}
+
+================================================================================
+{{{name}}} ({{{id}}})
+{{#each used_by}}
+  - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} - {{{crate.repository}}}{{/if}}
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/unless}}{{/each}}

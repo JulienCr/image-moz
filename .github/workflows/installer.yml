@@ -21,11 +21,22 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
       - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
       - name: Build the installer
         shell: pwsh
         run: ./installer/build.ps1
       - name: Check that Cargo.lock was up to date
         run: git diff --exit-code -- Cargo.lock
+      - name: Check the third-party notices
+        shell: pwsh
+        run: |
+          $text = Get-Content -Raw target/THIRD-PARTY-LICENSES.txt
+          foreach ($name in 'eframe', 'option-ext', 'Font: Inter-OFL', 'Font: Phosphor-MIT') {
+            if (-not $text.Contains($name)) { throw "missing from the notices: $name" }
+          }
+          "$($text.Length) characters"
       - uses: actions/upload-artifact@v7
         with:
           name: installer

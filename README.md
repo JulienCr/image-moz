@@ -82,7 +82,7 @@ You need Windows and Rust with the MSVC toolchain.
 cargo run -- D:\renders      # run the app on a folder
 cargo test                   # unit tests
 pwsh tests\e2e\run.ps1       # end-to-end tests, takes over the mouse
-./installer/build.ps1        # installer, needs Inno Setup 6
+./installer/build.ps1        # installer, needs Inno Setup 6 and cargo-about
 ```
 
 CI skips a few media tests that its machines cannot run: run `cargo test` locally
@@ -96,3 +96,10 @@ These documents are in French:
 
 Commits follow [Conventional Commits](https://www.conventionalcommits.org/):
 release-please derives the version number and the changelog from them.
+
+## License
+
+Image Moz is released under the [GNU General Public License v3.0](LICENSE): you can
+use, change and share it, and any version you distribute must stay under the same
+license with its source code. The installer ships the licenses of the libraries and
+fonts it includes.

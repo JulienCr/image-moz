@@ -29,6 +29,8 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Files]
 Source: "..\target\release\{#ExeName}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\target\THIRD-PARTY-LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "bin\moz.cmd"; DestDir: "{app}\bin"; Flags: ignoreversion
 Source: "bin\moz"; DestDir: "{app}\bin"; Flags: ignoreversion
 

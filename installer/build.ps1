@@ -14,6 +14,14 @@ try {
     & cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
 
+    $notices = Join-Path $root 'target\THIRD-PARTY-LICENSES.txt'
+    & cargo about generate --locked --fail about.hbs -o $notices
+    if ($LASTEXITCODE -ne 0) { throw "cargo about failed ($LASTEXITCODE); install it with: cargo install cargo-about --features cli" }
+    foreach ($font in 'Inter-OFL', 'JetBrainsMono-OFL', 'Phosphor-MIT') {
+        $text = [IO.File]::ReadAllText((Join-Path $root "assets\fonts\$font.txt"))
+        [IO.File]::AppendAllText($notices, "`n$('=' * 80)`nFont: $font`n$('-' * 80)`n$text")
+    }
+
     & $iscc "/DAppVersion=$version" (Join-Path $PSScriptRoot 'image-moz.iss')
     if ($LASTEXITCODE -ne 0) { throw "ISCC failed ($LASTEXITCODE)" }
 } finally {
