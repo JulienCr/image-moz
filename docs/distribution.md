@@ -33,6 +33,20 @@ avec ISCC. La version est lue dans `Cargo.toml`. Il s'arrête à la première
 erreur. Le résultat est `installer/Output/image-moz-setup-<version>.exe`
 (dossier ignoré par git).
 
+## Publier une version
+
+release-please tient à jour une PR de release à chaque push sur `master`. Elle
+porte le nouveau numéro de version (`Cargo.toml`, `Cargo.lock`) et le
+`CHANGELOG.md`, déduits des commits : `fix:` donne un correctif, `feat:` une
+version mineure. Ne pas changer la version à la main.
+
+Fusionner cette PR crée le tag `v<version>` et la release GitHub, puis
+`.github/workflows/release.yml` construit l'installeur et l'y attache. Si cette
+construction échoue, relancer les jobs en échec depuis l'onglet Actions.
+
+Le dépôt doit autoriser GitHub Actions à créer des PR (Settings > Actions >
+General > « Allow GitHub Actions to create and approve pull requests »).
+
 ## Ce que l'installeur écrit
 
 - L'exe dans `C:\Program Files\Image Moz` (élévation UAC demandée), un

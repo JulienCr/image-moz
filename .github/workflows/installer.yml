@@ -1,0 +1,33 @@
+name: Installer
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build; defaults to the commit that triggered the caller.
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # The windows-latest image ships Inno Setup 6, which build.ps1 needs.
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the installer
+        shell: pwsh
+        run: ./installer/build.ps1
+      - name: Check that Cargo.lock was up to date
+        run: git diff --exit-code -- Cargo.lock
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          path: installer/Output/image-moz-setup-*.exe
+          if-no-files-found: error
