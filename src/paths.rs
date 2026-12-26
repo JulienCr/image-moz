@@ -10,5 +10,9 @@ pub fn fold(text: &str) -> String {
 #[cfg(target_os = "macos")]
 pub fn fold(text: &str) -> String {
     use unicode_normalization::UnicodeNormalization;
+    // ASCII is already NFC, and nearly every path is ASCII: skip the decomposition.
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     text.to_lowercase().nfc().collect()
 }
