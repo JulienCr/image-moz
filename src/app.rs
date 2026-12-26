@@ -208,6 +208,25 @@ fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
     }
 }
 
+/// What a pass does with a secondary window.
+#[derive(Debug, PartialEq)]
+enum Secondary {
+    Show,
+    /// It has to be created and cannot be: bring the root back and ask for another pass.
+    RestoreRoot,
+    /// Still cannot: leave it for a later pass.
+    Wait,
+}
+
+/// eframe paints a minimized or hidden root without an event loop, and panics if that pass creates a window.
+fn secondary_step(exists: bool, root_blocks: bool, restore_asked: bool) -> Secondary {
+    match (exists || !root_blocks, restore_asked) {
+        (true, _) => Secondary::Show,
+        (false, false) => Secondary::RestoreRoot,
+        (false, true) => Secondary::Wait,
+    }
+}
+
 pub struct ImageMozApp {
     config: Config,
     config_path: PathBuf,
@@ -239,6 +258,10 @@ pub struct ImageMozApp {
     pending_copy: Option<PendingCopy>,
     instance: Option<Primary>,
     published_target: isize,
+    /// The window of the root viewport, which outlives the content it shows; macOS only.
+    root_window: Option<isize>,
+    /// The root was asked back to open a window, and has not returned yet.
+    root_restore_asked: bool,
     /// Window to bring forward after a restore, while the OS hands the focus to the last one created.
     restore_focus: Option<(WindowId, Instant)>,
     restore_raised: bool,
@@ -269,6 +292,11 @@ fn load_icon() -> Option<Arc<IconData>> {
     }
 }
 
+/// `geometry::fit_to_monitors` with the frame of this platform's windows.
+fn fit(saved: WindowBounds, work: &[PxRect], scale: f32) -> Fitted {
+    geometry::fit_to_monitors(saved, work, scale, platform::window_frame())
+}
+
 /// Builder for a window; `fitted` is `None` for the default size and a system-chosen position.
 fn window_builder(title: String, fitted: Option<Fitted>, scale: f32, icon: Option<Arc<IconData>>) -> ViewportBuilder {
     let (width, height) = fitted.map_or(DEFAULT_SIZE, |f| (f.size.0 as f32 / scale, f.size.1 as f32 / scale));
@@ -289,7 +317,7 @@ impl Startup {
     pub fn from_config(config: Config) -> Self {
         let (plans, active_window) = session_plan(&config.session, |p| can_restore(&config, p));
         let (monitors, scale) = (platform::monitor_work_areas(), platform::system_scale());
-        let root_fit = plans.first().and_then(|p| p.bounds).map(|b| geometry::fit_to_monitors(b, &monitors, scale));
+        let root_fit = plans.first().and_then(|p| p.bounds).map(|b| fit(b, &monitors, scale));
         let root_placement = root_fit.and_then(|f| {
             let (x, y) = f.position?;
             Some(WindowBounds { x, y, width: f.size.0, height: f.size.1 })
@@ -300,7 +328,7 @@ impl Startup {
     /// The root viewport, placed where the first stored window was when it is still on a monitor.
     pub fn root_viewport(&self) -> ViewportBuilder {
         let stored = self.plans.first().and_then(|p| p.bounds);
-        let fitted = stored.map(|b| geometry::fit_to_monitors(b, &self.monitors, self.scale));
+        let fitted = stored.map(|b| fit(b, &self.monitors, self.scale));
         window_builder(APP_NAME.to_string(), fitted, self.scale, self.icon.clone())
     }
 }
@@ -373,7 +401,7 @@ impl ImageMozApp {
                 }
                 ROOT
             } else {
-                let fitted = plan.bounds.map(|b| geometry::fit_to_monitors(b, &monitors, scale));
+                let fitted = plan.bounds.map(|b| fit(b, &monitors, scale));
                 windows.add(state, fitted)
             };
             if let Some(window) = windows.get_mut(id) {
@@ -417,6 +445,8 @@ impl ImageMozApp {
             pending_copy: None,
             instance,
             published_target: 0,
+            root_window: platform::root_window(cc),
+            root_restore_asked: false,
             restore_focus: restore_focus.map(|id| (id, Instant::now())),
             restore_raised: false,
             render_state,
@@ -754,7 +784,7 @@ impl ImageMozApp {
         let default = ((DEFAULT_SIZE.0 * scale) as u32, (DEFAULT_SIZE.1 * scale) as u32);
         let size = from.and_then(|w| w.bounds).map_or(default, |b| (b.width, b.height));
         let wanted = geometry::detach_bounds((drag.cursor_px.x as i32, drag.cursor_px.y as i32), size, scale);
-        let fitted = geometry::fit_to_monitors(wanted, &platform::monitor_work_areas(), scale);
+        let fitted = fit(wanted, &platform::monitor_work_areas(), scale);
         self.windows.detach(drag.tab_id, fitted);
     }
 
@@ -1042,7 +1072,7 @@ impl ImageMozApp {
         let taken: Vec<WindowBounds> =
             self.windows.iter().filter(|w| w.viewer.is_some()).filter_map(|w| w.bounds).collect();
         let wanted = geometry::cascade(self.config.viewer_bounds?, &taken, self.scale);
-        Some(geometry::fit_to_monitors(wanted, &platform::monitor_work_areas(), self.scale))
+        Some(fit(wanted, &platform::monitor_work_areas(), self.scale))
     }
 
     /// Closes the current window; the last one takes the app with it.
@@ -1707,24 +1737,33 @@ impl ImageMozApp {
     }
 
     /// eframe skips `ui` when no window is visible, then closes every window that pass did not show,
-    /// so they are shown from `logic`. A window not yet created panics there: it needs `ui` to run.
+    /// so they are shown from `logic`.
     fn keep_hidden_windows(&mut self, ctx: &Context) {
         let unseen = ctx.input(|i| i.raw.viewports.values().all(|v| v.visible() == Some(false)));
         if !platform::KEEPS_HIDDEN_WINDOWS || !unseen {
             return;
         }
         for id in self.windows.ids().into_iter().filter(|id| *id != ROOT) {
-            if ctx.input(|i| i.raw.viewports.contains_key(&viewport_id(id))) {
-                self.show_secondary(ctx, id);
-            } else if let Some(hwnd) = self.windows.get(ROOT).and_then(|w| w.hwnd) {
-                platform::raise_window(hwnd);
-            } else {
-                platform::raise_any_own_window();
-            }
+            self.show_secondary(ctx, id);
         }
     }
 
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
+        let exists = ctx.input(|i| i.raw.viewports.contains_key(&viewport_id(id)));
+        let root_blocks = self.root_window.is_some_and(platform::blocks_window_creation);
+        self.root_restore_asked &= root_blocks;
+        match secondary_step(exists, root_blocks, self.root_restore_asked) {
+            Secondary::Show => {}
+            Secondary::RestoreRoot => {
+                self.root_restore_asked = true;
+                if let Some(root) = self.root_window {
+                    platform::raise_window(root);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Secondary::Wait => return,
+        }
         let Some(window) = self.windows.get(id) else { return };
         let title = match &window.viewer {
             Some(viewer) => format!("{} — {APP_NAME}", viewer.name()),
@@ -1912,6 +1951,15 @@ mod tests {
             assert_eq!(shortcut_for(key, false, true), None, "{key:?} without Ctrl");
         }
         assert_eq!(shortcut_for(Key::P, false, false), None);
+    }
+
+    #[test]
+    fn a_window_is_not_created_while_the_root_cannot_open_one() {
+        assert_eq!(secondary_step(false, true, false), Secondary::RestoreRoot);
+        // Asked once: a root that does not come back must not be asked on every pass.
+        assert_eq!(secondary_step(false, true, true), Secondary::Wait);
+        assert_eq!(secondary_step(true, true, false), Secondary::Show);
+        assert_eq!(secondary_step(false, false, false), Secondary::Show);
     }
 
     #[test]

@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindow};
-use objc2_foundation::{NSPoint, NSRect};
+use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSView, NSWindow, NSWindowStyleMask};
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::geometry::PxRect;
 
@@ -80,6 +81,30 @@ fn bring_forward(app: &NSApplication, window: &NSWindow) {
     }
     window.makeKeyAndOrderFront(None);
     app.activate();
+}
+
+/// The number of the window eframe was created with: the root viewport's, as long as the app runs.
+pub fn root_window(cc: &eframe::CreationContext) -> Option<isize> {
+    MainThreadMarker::new()?;
+    let RawWindowHandle::AppKit(handle) = cc.window_handle().ok()?.as_raw() else { return None };
+    // SAFETY: the handle carries the live NSView of the root window, and this is the main thread.
+    let view: &NSView = unsafe { handle.ns_view.cast().as_ref() };
+    Some(view.window()?.windowNumber())
+}
+
+/// Whether eframe would panic creating a window while `root` is as it is: minimized or hidden.
+pub fn blocks_window_creation(root: isize) -> bool {
+    let Some(mtm) = MainThreadMarker::new() else { return false };
+    let app = NSApplication::sharedApplication(mtm);
+    app.windowWithWindowNumber(root).is_some_and(|window| app.isHidden() || window.isMiniaturized())
+}
+
+/// What a titled window adds around its content: the title bar, whose height varies with macOS.
+pub fn window_frame() -> (i32, i32) {
+    let Some(mtm) = MainThreadMarker::new() else { return (0, 0) };
+    let content = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(100.0, 100.0));
+    let frame = NSWindow::frameRectForContentRect_styleMask(content, NSWindowStyleMask::Titled, mtm);
+    ((frame.size.width - 100.0).round() as i32, (frame.size.height - 100.0).round() as i32)
 }
 
 /// Restores and raises a window; safe from any thread.
@@ -172,8 +197,6 @@ pub fn monitor_work_areas() -> Vec<PxRect> {
 
 #[cfg(test)]
 mod tests {
-    use objc2_foundation::{NSPoint, NSRect, NSSize};
-
     use super::*;
 
     #[test]
@@ -189,6 +212,7 @@ mod tests {
     fn off_the_main_thread_everything_is_empty() {
         assert_eq!(cursor_pos(), None);
         assert!(monitor_work_areas().is_empty());
+        assert_eq!(window_frame(), (0, 0));
         assert_eq!(foreground_own_window(), None);
     }
 

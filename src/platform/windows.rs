@@ -404,6 +404,21 @@ pub fn enable_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Not tracked: the window creation guard is macOS only.
+pub fn root_window(_cc: &eframe::CreationContext) -> Option<isize> {
+    None
+}
+
+/// Never reported on Windows, which behaves as eframe does.
+pub fn blocks_window_creation(_root: isize) -> bool {
+    false
+}
+
+/// What a window adds around its inner size at 100% scale: side borders plus the title bar.
+pub fn window_frame() -> (i32, i32) {
+    (16, 39)
+}
+
 /// Off: Windows behaves as eframe does, see `ImageMozApp::keep_hidden_windows`.
 pub const KEEPS_HIDDEN_WINDOWS: bool = false;
 
