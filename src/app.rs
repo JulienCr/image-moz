@@ -78,6 +78,7 @@ struct TabDrag {
     target: Option<DropTarget>,
 }
 
+#[derive(Debug, PartialEq)]
 enum KeyAction {
     Move(Dir, bool),
     CopyFiles,
@@ -163,6 +164,55 @@ fn preview_action(i: &mut egui::InputState, media: bool, detachable: bool) -> Op
     }
 }
 
+/// The gallery's action for this frame's keys, none while a text field has them.
+fn gallery_keys(ctx: &Context) -> Option<KeyAction> {
+    if ctx.egui_wants_keyboard_input() {
+        return None;
+    }
+    ctx.input_mut(|i| {
+        if shortcuts::take_detach(i) {
+            return Some(KeyAction::OpenWindow);
+        }
+        let m = i.modifiers;
+        if m.command {
+            // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            if m.shift || !copy {
+                return None;
+            }
+            return Some(if m.alt { KeyAction::CopyPaths } else { KeyAction::CopyFiles });
+        }
+        // `Ctrl` alone is not the command key on a Mac.
+        if m.alt || m.ctrl {
+            return None;
+        }
+        for (key, dir) in [
+            (Key::ArrowLeft, Dir::Left),
+            (Key::ArrowRight, Dir::Right),
+            (Key::ArrowUp, Dir::Up),
+            (Key::ArrowDown, Dir::Down),
+        ] {
+            if i.key_pressed(key) {
+                i.consume_key(m, key);
+                return Some(KeyAction::Move(dir, m.shift));
+            }
+        }
+        let fresh_space = fresh_press(i, Key::Space);
+        if !m.shift && i.consume_key(m, Key::Space) && fresh_space {
+            return Some(KeyAction::Open);
+        }
+        (!m.shift && i.key_pressed(Key::P)).then_some(KeyAction::Pin)
+    })
+}
+
+/// Like [`gallery_keys`], for the preview in a window.
+fn preview_keys(ctx: &Context, media: bool) -> Option<PreviewAction> {
+    if ctx.egui_wants_keyboard_input() {
+        return None;
+    }
+    ctx.input_mut(|i| preview_action(i, media, true))
+}
+
 /// The actions that only touch what is previewed.
 fn apply_to_preview(preview: &mut PreviewState, action: PreviewAction) {
     match action {
@@ -214,7 +264,12 @@ fn zoom_steps(events: &[egui::Event], rest: &mut f32) -> i32 {
             && delta.y != 0.0
         {
             if *unit == egui::MouseWheelUnit::Point {
-                *rest += delta.y / POINTS_PER_ZOOM_STEP;
+                let travel = delta.y / POINTS_PER_ZOOM_STEP;
+                // A small move back must not first undo the part step left the other way.
+                if travel.abs() < 1.0 && travel * *rest < 0.0 {
+                    *rest = 0.0;
+                }
+                *rest += travel;
                 steps += rest.trunc() as i32;
                 *rest -= rest.trunc();
             } else {
@@ -913,7 +968,6 @@ impl ImageMozApp {
             None => {}
         }
 
-        ctx.input_mut(shortcuts::drop_detach_text);
         let typing = ctx.egui_wants_keyboard_input();
         let browsing = self.windows.state(self.cur).active_tab().is_some_and(|t| t.preview.is_none());
         let (layout, rescan, zoom) = ctx.input(|i| {
@@ -972,44 +1026,10 @@ impl ImageMozApp {
             self.handle_preview_keys(ctx);
             return;
         }
-        if ctx.egui_wants_keyboard_input() || tab.library.is_empty() || tab.gallery.order().is_empty() {
+        if tab.library.is_empty() || tab.gallery.order().is_empty() {
             return;
         }
-        let action = ctx.input_mut(|i| {
-            if shortcuts::take_detach(i) {
-                return Some(KeyAction::OpenWindow);
-            }
-            let m = i.modifiers;
-            if m.command {
-                // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
-                let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-                if m.shift || !copy {
-                    return None;
-                }
-                return Some(if m.alt { KeyAction::CopyPaths } else { KeyAction::CopyFiles });
-            }
-            // `Ctrl` alone is not the command key on a Mac.
-            if m.alt || m.ctrl {
-                return None;
-            }
-            for (key, dir) in [
-                (Key::ArrowLeft, Dir::Left),
-                (Key::ArrowRight, Dir::Right),
-                (Key::ArrowUp, Dir::Up),
-                (Key::ArrowDown, Dir::Down),
-            ] {
-                if i.key_pressed(key) {
-                    i.consume_key(m, key);
-                    return Some(KeyAction::Move(dir, m.shift));
-                }
-            }
-            let fresh_space = fresh_press(i, Key::Space);
-            if !m.shift && i.consume_key(m, Key::Space) && fresh_space {
-                return Some(KeyAction::Open);
-            }
-            (!m.shift && i.key_pressed(Key::P)).then_some(KeyAction::Pin)
-        });
-        match action {
+        match gallery_keys(ctx) {
             Some(KeyAction::Move(dir, extend)) => {
                 if let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() {
                     tab.move_focus(dir, extend);
@@ -1029,16 +1049,13 @@ impl ImageMozApp {
     }
 
     fn handle_preview_keys(&mut self, ctx: &Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
         let media = self
             .windows
             .state(self.cur)
             .active_tab()
             .and_then(|t| t.preview.as_ref())
             .is_some_and(PreviewState::has_player);
-        match ctx.input_mut(|i| preview_action(i, media, true)) {
+        match preview_keys(ctx, media) {
             Some(PreviewAction::CopyFiles) => self.copy_files(ctx),
             Some(PreviewAction::CopyPaths) => self.copy_paths(ctx),
             Some(PreviewAction::Detach) => self.open_viewer(ctx),
@@ -1932,6 +1949,44 @@ mod tests {
         if cfg!(target_os = "macos") { Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE } } else { platform_ctrl() }
     }
 
+    /// What the gallery and a preview make of the detach chord, a field holding the focus or not.
+    fn detach_keys(typing: bool) -> (Option<KeyAction>, Option<PreviewAction>) {
+        let ctx = Context::default();
+        let mut text = String::new();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let field = ui.text_edit_singleline(&mut text);
+            if typing {
+                field.request_focus();
+            }
+        });
+        let modifiers = if cfg!(target_os = "macos") { Modifiers::ALT } else { platform_ctrl() };
+        let events = vec![key_event(Key::Space, modifiers)];
+        let mut found = (None, None);
+        let _ = ctx.run_ui(egui::RawInput { events, modifiers, ..Default::default() }, |ui| {
+            found = (gallery_keys(ui.ctx()), preview_keys(ui.ctx(), false));
+            ui.text_edit_singleline(&mut text);
+        });
+        found
+    }
+
+    #[test]
+    fn no_viewer_opens_while_a_field_has_the_focus() {
+        assert_eq!(detach_keys(false).0, Some(KeyAction::OpenWindow));
+        assert_eq!(detach_keys(true), (None, None));
+    }
+
+    #[test]
+    fn ctrl_alone_opens_nothing_in_the_gallery() {
+        let ctrl = platform_ctrl();
+        for key in [Key::Space, Key::ArrowRight, Key::P] {
+            let raw = egui::RawInput { events: vec![key_event(key, ctrl)], modifiers: ctrl, ..Default::default() };
+            let mut action = None;
+            let _ = Context::default().run_ui(raw, |ui| action = gallery_keys(ui.ctx()));
+            let detach = key == Key::Space && !cfg!(target_os = "macos");
+            assert_eq!(action, detach.then_some(KeyAction::OpenWindow), "Ctrl+{key:?}");
+        }
+    }
+
     #[test]
     fn a_held_space_does_not_toggle_playback() {
         let ctx = Context::default();
@@ -2018,6 +2073,13 @@ mod tests {
         let mut rest = 0.0;
         assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::COMMAND)], &mut rest), 1);
         assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::NONE)], &mut rest), 0);
+    }
+
+    #[test]
+    fn a_reversed_trackpad_zoom_drops_the_part_step() {
+        let mut rest = 0.0;
+        let mut points = |y| zoom_steps(&[wheel(egui::MouseWheelUnit::Point, y, Modifiers::COMMAND)], &mut rest);
+        assert_eq!([points(36.0), points(-30.0), points(-10.0)], [0, 0, -1]);
     }
 
     #[test]

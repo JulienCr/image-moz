@@ -18,6 +18,7 @@ pub const OPEN_HINT: &str = if MAC {
     "ou clic droit sur un dossier dans l'Explorateur › Ouvrir dans Image Moz"
 };
 pub const ORBIT_GESTURE: &str = if MAC { "Glisser" } else { "Clic milieu" };
+pub const WHEEL_GESTURE: &str = if MAC { "Défilement" } else { "Molette" };
 pub const PAN_GESTURE: &str = if MAC { "Maj + glisser" } else { "Maj + clic milieu" };
 
 /// Dragging with one of these turns a 3D model, or moves it with `Maj`; a trackpad has no middle button.
@@ -35,13 +36,6 @@ pub fn take_detach(i: &mut InputState) -> bool {
     let chord = if MAC { m.alt && !m.command } else { m.command && !m.alt };
     let fresh = fresh_press(i, Key::Space);
     chord && !m.shift && i.consume_key(m, Key::Space) && fresh
-}
-
-/// Removes the non-breaking space `Option+Espace` also types on a Mac, before a text field reads it.
-pub fn drop_detach_text(i: &mut InputState) {
-    if MAC {
-        i.events.retain(|e| !matches!(e, Event::Text(text) if text == "\u{a0}"));
-    }
 }
 
 /// `F5`, and `Cmd+R` on a Mac.
@@ -74,16 +68,5 @@ mod tests {
         assert!(!rescan(Key::R, Modifiers::NONE));
         let cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
         assert_eq!(rescan(Key::R, cmd), MAC);
-    }
-
-    #[test]
-    fn option_space_types_nothing_on_a_mac() {
-        let text = |t: &str| Event::Text(t.to_owned());
-        let left = run(vec![text("\u{a0}"), text(" ")], Modifiers::ALT, |i| {
-            drop_detach_text(i);
-            i.events.clone()
-        });
-        let kept = if MAC { vec![text(" ")] } else { vec![text("\u{a0}"), text(" ")] };
-        assert_eq!(left, kept);
     }
 }
