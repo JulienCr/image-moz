@@ -16,6 +16,9 @@ use self::windows as backend;
 
 pub use player::{Phase, Player, Status, Volume};
 
+/// Why nothing plays on macOS; the preview shows it without calling the file unreadable.
+pub const NOT_YET: &str = "Lecture pas encore disponible sur Mac";
+
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media").join(name)

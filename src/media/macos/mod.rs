@@ -5,7 +5,7 @@ pub(super) mod reader;
 
 pub(super) use engine::{Event, run};
 
-const NOT_YET: &str = "Lecture pas encore disponible sur Mac";
+use super::NOT_YET;
 
 #[cfg(test)]
 mod tests {

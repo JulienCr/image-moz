@@ -33,6 +33,8 @@ pub struct Entry {
     /// The file is valid but has no preview to draw (a `.blend` without thumbnail).
     pub no_preview: bool,
     pub error: bool,
+    /// Why the file cannot be read here, when that is no fault of the file.
+    pub unavailable: Option<String>,
     pub arrived_at: Option<Instant>,
     /// Key of the thumbnail of this version of the file, see `thumbs::key_for`.
     pub thumb_key: ThumbKey,
@@ -60,6 +62,7 @@ impl Entry {
             duration: None,
             no_preview: false,
             error: false,
+            unavailable: None,
             arrived_at: None,
         }
     }
@@ -381,7 +384,7 @@ impl Library {
         self.entries.reserve(entries.len());
         self.spellings.reserve(entries.len());
         for entry in entries {
-            // A file listed as it is keeps its size, its error and its highlight.
+            // A file listed as it is keeps its size, its failure and its highlight.
             if !self.entries.get(entry.path.as_os_str()).is_some_and(|old| old.thumb_key == entry.thumb_key) {
                 self.insert(entry);
             }
@@ -482,6 +485,7 @@ impl Library {
                     e.duration = None;
                     e.no_preview = false;
                     e.error = false;
+                    e.unavailable = None;
                     e.thumb_key = key_for_folded(&e.folded.to_string_lossy(), e.mtime, e.size);
                     return false;
                 }
@@ -514,6 +518,7 @@ impl Library {
     pub fn clear_errors(&mut self) {
         for entry in self.entries.values_mut() {
             entry.error = false;
+            entry.unavailable = None;
         }
     }
 
@@ -1034,10 +1039,12 @@ mod tests {
         touch(&p, 10);
         let mut lib = lib_of(d.path(), false);
         lib.get_mut(&p).unwrap().error = true;
+        lib.get_mut(&p).unwrap().unavailable = Some("x".into());
         lib.get_mut(&p).unwrap().dims = Some((1, 1));
         assert!(!lib.apply(&FsChange::Upsert(p.clone()), Instant::now()));
         let e = lib.get(&p).unwrap();
         assert!(!e.error);
+        assert_eq!(e.unavailable, None);
         assert_eq!(e.dims, None);
     }
 

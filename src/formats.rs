@@ -74,6 +74,9 @@ pub enum DecodeError {
     MissingCodec(&'static str),
     #[error("{0}")]
     Media(String),
+    /// The format cannot be read here; the text tells the user why.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("no embedded preview")]
     NoPreview,
 }

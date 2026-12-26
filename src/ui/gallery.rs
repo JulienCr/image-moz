@@ -339,6 +339,11 @@ fn paint_pill(painter: &Painter, right: f32, top: f32, pill: &Pill) -> Rect {
     rect
 }
 
+const BADGE_MARGIN: f32 = 6.0;
+const BADGE_H: f32 = 18.0;
+/// Height at the bottom of a tile that its badge covers.
+const BADGE_STRIP: f32 = BADGE_MARGIN + BADGE_H;
+
 /// Format label at the bottom-left corner of a tile.
 fn draw_badge(painter: &Painter, tile: Rect, label: &str, p: &Palette) {
     let format = TextFormat {
@@ -349,8 +354,8 @@ fn draw_badge(painter: &Painter, tile: Rect, label: &str, p: &Palette) {
     };
     let galley = painter.layout_job(LayoutJob::single_section(label.to_string(), format));
     let rect = Rect::from_min_size(
-        pos2(tile.left() + 6.0, tile.bottom() - 6.0 - 18.0),
-        vec2(galley.size().x + 12.0, 18.0),
+        pos2(tile.left() + BADGE_MARGIN, tile.bottom() - BADGE_STRIP),
+        vec2(galley.size().x + 12.0, BADGE_H),
     );
     painter.rect_filled(rect, CornerRadius::same(4), p.badge_bg);
     painter.galley(pos2(rect.min.x + 6.0, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
@@ -379,18 +384,49 @@ fn draw_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, w
     }
 }
 
+/// [`draw_note`] for a sentence, wrapped to `rect`; returns where it went, `None` if it cannot fit.
+fn draw_wrapped_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, note: &str, note_color: Color32) -> Option<Rect> {
+    let tiny = rect.width().min(rect.height()) < 64.0;
+    let size = if tiny { 20.0 } else { 28.0 };
+    let icon = painter.layout_no_wrap(glyph.to_string(), theme::icon_font(size), glyph_color);
+    let width = (rect.width() - 8.0).max(1.0);
+    let mut job = LayoutJob::simple(note.to_string(), FontId::proportional(11.5), note_color, width);
+    job.halign = egui::Align::Center;
+    let text = painter.layout_job(job);
+    let icon_h = icon.size().y;
+    let with_note = !tiny && icon_h + 8.0 + text.size().y <= rect.height();
+    let total = icon_h + if with_note { 8.0 + text.size().y } else { 0.0 };
+    let top = rect.center().y - total / 2.0;
+    painter.galley(pos2(rect.center().x - icon.size().x / 2.0, top), icon, glyph_color);
+    with_note.then(|| {
+        let at = pos2(rect.center().x, top + icon_h + 8.0);
+        let drawn = text.rect.translate(at.to_vec2());
+        painter.galley(at, text, note_color);
+        drawn
+    })
+}
+
+fn unavailable_glyph(path: &Path) -> &'static str {
+    match formats::kind(path) {
+        Some(formats::MediaKind::Video) => icons::PLAY,
+        Some(formats::MediaKind::Audio) => icons::SPEAKER_HIGH,
+        _ => icons::IMAGE,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Placeholder {
+enum Placeholder<'a> {
     Loading,
     Unreadable,
     NoPreview,
+    Unavailable { glyph: &'static str, reason: &'a str },
 }
 
-struct TileLook {
+struct TileLook<'a> {
     texture: Option<(TextureId, Vec2)>,
     /// Image opacity, 0 to 1, during the fade-in.
     fade: f32,
-    placeholder: Placeholder,
+    placeholder: Placeholder<'a>,
     badge: Option<Cow<'static, str>>,
     hovered: bool,
     selected: bool,
@@ -400,7 +436,7 @@ struct TileLook {
     arrival: Option<f32>,
 }
 
-fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
+fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook<'_>, p: &Palette) {
     let radius = CornerRadius::same(TILE_RADIUS);
     painter.rect_filled(rect, radius, p.tile_placeholder);
     match (look.texture, look.placeholder) {
@@ -412,6 +448,11 @@ fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
         (None, Placeholder::NoPreview) => {
             let dim = p.text_weak.gamma_multiply(0.7);
             draw_note(painter, rect, icons::CUBE, dim, "pas d'aperçu", p.text_weak);
+        }
+        (None, Placeholder::Unavailable { glyph, reason }) => {
+            let dim = p.text_weak.gamma_multiply(0.7);
+            let strip = if look.badge.is_some() { BADGE_STRIP } else { 0.0 };
+            draw_wrapped_note(painter, rect.with_max_y(rect.bottom() - strip), glyph, dim, reason, p.text_weak);
         }
         (None, Placeholder::Loading) => {}
     }
@@ -534,6 +575,9 @@ fn tooltip_ui(ui: &mut Ui, entry: &Entry, texture: Option<(TextureId, Vec2)>, re
         if recursive && !entry.rel_dir.is_empty() {
             ui.label(RichText::new(&entry.rel_dir).size(12.0).color(p.text_weak));
         }
+        if let Some(reason) = &entry.unavailable {
+            ui.label(RichText::new(reason).size(12.0).color(p.text_weak));
+        }
     });
 }
 
@@ -628,6 +672,7 @@ impl Thumbs {
                     ThumbOutcome::Ready(thumb) => {
                         entry.error = false;
                         entry.no_preview = false;
+                        entry.unavailable = None;
                         entry.triangles = thumb.triangles;
                         entry.duration = thumb.duration;
                         Some(thumb.orig_dims)
@@ -635,6 +680,10 @@ impl Thumbs {
                     ThumbOutcome::Dims(dims) => Some(*dims),
                     ThumbOutcome::Failed => {
                         entry.error = true;
+                        None
+                    }
+                    ThumbOutcome::Unavailable(reason) => {
+                        entry.unavailable = Some(reason.clone());
                         None
                     }
                     ThumbOutcome::NoPreview => {
@@ -993,6 +1042,7 @@ impl Gallery {
                 && e.dims.is_none()
                 && !e.error
                 && !e.no_preview
+                && e.unavailable.is_none()
             {
                 jobs.push(ThumbJob { path: path.clone(), key: e.thumb_key });
             }
@@ -1137,7 +1187,7 @@ impl Gallery {
             let key = entry.thumb_key;
             let in_view = rel.intersects(viewport);
             let loaded = view.thumbs.textures.contains(key);
-            if !loaded && !(entry.error || entry.no_preview) {
+            if !loaded && !(entry.error || entry.no_preview || entry.unavailable.is_some()) {
                 let job = ThumbJob { path: path.clone(), key };
                 if in_view {
                     near_jobs.push(job);
@@ -1162,6 +1212,8 @@ impl Gallery {
                 Placeholder::Unreadable
             } else if entry.no_preview {
                 Placeholder::NoPreview
+            } else if let Some(reason) = &entry.unavailable {
+                Placeholder::Unavailable { glyph: unavailable_glyph(path), reason }
             } else {
                 Placeholder::Loading
             };
@@ -1797,6 +1849,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_result_marks_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("a.png");
+        write_image(&img);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        let key = library.get(&img).unwrap().thumb_key;
+        let outcome = ThumbOutcome::Unavailable("x".into());
+        thumbs.backlog.push_back(crate::thumbs::ThumbResult { path: img.clone(), key, outcome });
+        thumbs.poll(&ctx, &mut [(&mut library, &mut gallery)]);
+        assert_eq!(library.get(&img).unwrap().unavailable.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_wrapped_note_stays_above_the_badge() {
+        let (ctx, ..) = test_thumbs(tempfile::tempdir().unwrap().path());
+        let reason = "Lecture pas encore disponible sur Mac";
+        let mut shown = Vec::new();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for side in [64.0, 80.0, 96.0, 112.0, 125.0, 200.0] {
+                let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(side, side));
+                let above = tile.with_max_y(tile.bottom() - BADGE_STRIP);
+                let note = draw_wrapped_note(ui.painter(), above, icons::PLAY, Color32::WHITE, reason, Color32::WHITE);
+                if let Some(note) = note {
+                    assert!(above.contains_rect(note), "{side}: {note:?}");
+                    shown.push(side);
+                }
+            }
+        });
+        assert!(shown.contains(&200.0) && !shown.contains(&64.0), "{shown:?}");
+    }
+
+    #[test]
     fn retry_failed_gives_broken_files_another_attempt() {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.png");
@@ -1806,8 +1891,10 @@ mod tests {
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
 
+        library.get_mut(&bad).unwrap().unavailable = Some("x".into());
         gallery.retry_failed(&mut thumbs, &mut library);
         assert!(!library.get(&bad).unwrap().error);
+        assert!(library.get(&bad).unwrap().unavailable.is_none());
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
     }

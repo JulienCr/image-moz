@@ -61,6 +61,8 @@ pub enum ThumbOutcome {
     Ready(Thumb),
     Dims((u32, u32)),
     Failed,
+    /// The file cannot be read here, for the reason carried.
+    Unavailable(String),
     /// The file is valid but carries nothing to show (a `.blend` without thumbnail).
     NoPreview,
 }

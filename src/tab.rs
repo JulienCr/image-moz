@@ -388,7 +388,7 @@ impl Tab {
     }
 
     /// Ends a scan: a first one adds what is left, a rescan swaps the library for its result,
-    /// keeping dims, error and highlight of unchanged files.
+    /// keeping dims, failure and highlight of unchanged files.
     fn apply_scan(&mut self, ctx: &Context, thumbs: &mut Thumbs, result: ScanResult) {
         match result {
             Err(e) => {
@@ -417,6 +417,7 @@ impl Tab {
                                 entry.duration = old.duration;
                                 entry.no_preview = old.no_preview;
                                 entry.error = old.error;
+                                entry.unavailable = old.unavailable.clone();
                                 entry.arrived_at = old.arrived_at;
                             }
                             Some(_) => {}
@@ -1040,6 +1041,24 @@ mod tests {
         assert_eq!(tab.library.len(), 4);
         assert_eq!(tab.unseen, 0, "what comes back is not new");
         assert!(tab.library.get(&late).unwrap().arrived_at.is_none());
+    }
+
+    #[test]
+    fn a_rescan_keeps_why_a_file_is_unavailable() {
+        let (root, d) = dirs(1);
+        let ctx = Context::default();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        let file = d[0].join("a.mp4");
+        std::fs::write(&file, b"x").unwrap();
+        let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
+        tab.library.get_mut(&file).unwrap().unavailable = Some("x".into());
+
+        std::fs::write(d[0].join("b.png"), b"x").unwrap();
+        let entries = crate::library::scan(&d[0], false).unwrap();
+        tab.apply_scan(&ctx, &mut thumbs, Ok(entries));
+        assert_eq!(tab.library.len(), 2);
+        assert_eq!(tab.library.get(&file).unwrap().unavailable.as_deref(), Some("x"));
     }
 
     /// Cuts the real watcher off: its late events would land among the ones a test sends.
