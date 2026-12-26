@@ -10,7 +10,7 @@ use eframe::egui::{
 use super::status;
 use super::theme::{self, icons};
 use super::toolbar::{Button, button};
-use crate::scratchpads::{Origin, Scratchpad, ScratchpadSettings, Scanner, SourceFilter};
+use crate::scratchpads::{HAS_SOURCES, Scratchpad, ScratchpadSettings, Scanner, SourceFilter};
 
 const ROW_HEIGHT: f32 = 54.0;
 const PAD: f32 = 16.0;
@@ -53,11 +53,13 @@ pub fn header(ui: &mut Ui, settings: &mut ScratchpadSettings, scanner: &Scanner,
             ui.set_min_width(260.0);
             ui.checkbox(&mut settings.show_empty, "Afficher les scratchpads vides");
             ui.checkbox(&mut settings.show_sessionless, "Afficher les dossiers sans session identifiée");
-            ui.separator();
-            ui.label(RichText::new("Sources").color(p.text_weak));
-            ui.radio_value(&mut settings.sources, SourceFilter::Both, "Windows et WSL");
-            ui.radio_value(&mut settings.sources, SourceFilter::Windows, "Windows seulement");
-            ui.radio_value(&mut settings.sources, SourceFilter::Wsl, "WSL seulement");
+            if HAS_SOURCES {
+                ui.separator();
+                ui.label(RichText::new("Sources").color(p.text_weak));
+                ui.radio_value(&mut settings.sources, SourceFilter::Both, "Windows et WSL");
+                ui.radio_value(&mut settings.sources, SourceFilter::Windows, "Windows seulement");
+                ui.radio_value(&mut settings.sources, SourceFilter::Wsl, "WSL seulement");
+            }
         });
         events.settings_changed = *settings != before;
         events.sources_changed = settings.sources != before.sources;
@@ -139,13 +141,13 @@ pub fn list(ui: &mut Ui, rows: &[&Scratchpad], scanner: &Scanner) -> Option<RowE
             let date = status::local_date_text(row.modified);
             let date = ui.painter().layout_no_wrap(date, FontId::proportional(12.5), p.text_muted);
             let date_x = rect.right() - PAD - date.size().x;
-            let badge_text = match row.origin {
-                Origin::Windows => "Windows",
-                Origin::Wsl => "WSL",
-            };
-            let badge_left = rect.right() - PAD - DATE_WIDTH - GAP - BADGE_WIDTH;
-            badge(ui, Rect::from_min_size(pos2(badge_left, rect.top()), vec2(BADGE_WIDTH, ROW_HEIGHT)), badge_text);
-            let text_clip = Rect::from_min_max(rect.min, pos2(badge_left - GAP, rect.bottom()));
+            let mut text_right = rect.right() - PAD - DATE_WIDTH - GAP;
+            if HAS_SOURCES {
+                let badge_left = text_right - BADGE_WIDTH;
+                badge(ui, Rect::from_min_size(pos2(badge_left, rect.top()), vec2(BADGE_WIDTH, ROW_HEIGHT)), row.origin.label());
+                text_right = badge_left - GAP;
+            }
+            let text_clip = Rect::from_min_max(rect.min, pos2(text_right, rect.bottom()));
             let painter = ui.painter().with_clip_rect(text_clip.intersect(ui.clip_rect()));
             painter.galley(pos2(rect.left() + PAD, top), title, Color32::PLACEHOLDER);
             painter.galley(pos2(rect.left() + PAD, top + block - sub.size().y), sub, Color32::PLACEHOLDER);
