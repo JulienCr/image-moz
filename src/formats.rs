@@ -19,11 +19,12 @@ const EXTENSIONS: &[&str] = &[
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "stl", "3mf"];
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
+const BLEND_EXTENSIONS: &[&str] = &["blend"];
 
 /// Every supported extension, lower case.
 pub fn extensions() -> impl Iterator<Item = &'static str> {
-    let listed = [EXTENSIONS, MODEL_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS];
-    listed.into_iter().flatten().copied().chain(["blend"])
+    let listed = [EXTENSIONS, MODEL_EXTENSIONS, BLEND_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS];
+    listed.into_iter().flatten().copied()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -96,7 +97,7 @@ pub fn kind(path: &Path) -> Option<MediaKind> {
         Some(MediaKind::Image)
     } else if MODEL_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Model)
-    } else if ext == "blend" {
+    } else if BLEND_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Blend)
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Video)

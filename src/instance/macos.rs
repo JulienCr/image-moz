@@ -64,7 +64,10 @@ define_class!(
         fn open_documents(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
             let direct: Option<Retained<NSAppleEventDescriptor>> =
                 unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
-            let Some(direct) = direct else { return };
+            let Some(direct) = direct else {
+                log::warn!("open event without a direct object: ignored");
+                return;
+            };
             self.deliver(&descriptor_urls(&direct));
         }
 
@@ -75,6 +78,7 @@ define_class!(
             let yes: &AnyObject = &yes;
             let options = NSDictionary::from_slices(&[unsafe { NSPasteboardURLReadingFileURLsOnlyKey }], &[yes]);
             let Some(objects) = (unsafe { pasteboard.readObjectsForClasses_options(&classes, Some(&options)) }) else {
+                log::warn!("service pasteboard cannot be read: ignored");
                 return;
             };
             let urls: Vec<_> = objects.iter().filter_map(|object| object.downcast::<NSURL>().ok()).collect();
@@ -90,8 +94,13 @@ impl Opener {
     }
 
     fn deliver(&self, urls: &NSArray<NSURL>) {
+        let paths = file_paths(urls);
+        if paths.is_empty() {
+            log::warn!("open request without a file path: ignored");
+            return;
+        }
         let inbox = self.ivars();
-        for path in file_paths(urls) {
+        for path in paths {
             let _ = inbox.tx.send(Some(path));
         }
         // Not set yet on a cold start: the first frame drains the channel anyway.
@@ -197,7 +206,8 @@ mod tests {
     #[test]
     fn paths_received_before_the_ui_exists_are_kept() {
         let (tx, primary) = channel();
-        tx.send(Some(PathBuf::from("/a"))).unwrap();
+        let opener = Opener::new(Inbox { tx, wake: primary.wake.clone() });
+        opener.deliver(&NSArray::from_retained_slice(&[file_url("/a")]));
         assert_eq!(primary.try_iter(), [Some(PathBuf::from("/a"))]);
     }
 }

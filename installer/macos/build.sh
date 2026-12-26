@@ -9,13 +9,19 @@ version=$(awk -F'"' '/^version *=/ { print $2; exit }' Cargo.toml)
 [ -n "$version" ] || { echo "version not found in Cargo.toml" >&2; exit 1; }
 
 installed="/Applications/Image Moz.app"
-stop_if_running() {
+bin="$HOME/.local/bin"
+# Everything that forbids installing, so that it is refused before anything is replaced.
+preflight() {
     if pgrep -f "^$installed/Contents/MacOS/image-moz" >/dev/null; then
         echo "Image Moz tourne : quitte l'app puis relance ce script." >&2
         exit 1
     fi
+    if [ -e "$bin/moz" ] && ! command grep -q "Image Moz" "$bin/moz"; then
+        echo "$bin/moz existe et n'appartient pas à Image Moz : déplace-le puis relance ce script." >&2
+        exit 1
+    fi
 }
-stop_if_running
+preflight
 
 cargo build --release --locked
 
@@ -51,17 +57,24 @@ command cp LICENSE "$notices" "$app/Contents/Resources/"
 plutil -lint "$app/Contents/Info.plist"
 codesign --force -s - "$app"
 
-# Again: it may have been launched during the build. Moved, so that only one copy gets registered.
-stop_if_running
-command rm -rf "$installed"
-command mv "$app" "$installed"
-
-bin="$HOME/.local/bin"
-mkdir -p "$bin"
-if [ -e "$bin/moz" ] && ! command grep -q "Image Moz" "$bin/moz"; then
-    echo "$bin/moz existe et n'appartient pas à Image Moz : déplace-le puis relance ce script." >&2
-    exit 1
+# Again: it may have been launched during the build.
+preflight
+# Moved, so that only one copy gets registered. It arrives under a name that is not an app's,
+# so the installed one stays in place until the new one is whole.
+staged="/Applications/.image-moz.new"
+previous="/Applications/.image-moz.old"
+command rm -rf "$staged" "$previous"
+command mv "$app" "$staged"
+if [ -e "$installed" ]; then
+    command mv "$installed" "$previous"
 fi
+command mv "$staged" "$installed" || {
+    [ ! -e "$previous" ] || command mv "$previous" "$installed"
+    exit 1
+}
+command rm -rf "$previous"
+
+mkdir -p "$bin"
 command rm -f "$bin/moz"
 command cp installer/macos/moz "$bin/moz"
 chmod +x "$bin/moz"
