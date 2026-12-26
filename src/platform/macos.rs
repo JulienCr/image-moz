@@ -1,21 +1,26 @@
-//! Clipboard, shell, window, cursor and screen helpers on macOS; drag out is not wired up yet.
+//! Clipboard, drag out, shell, window, cursor and screen helpers on macOS.
 //!
 //! The desktop unit is the point, origin at the top left of the primary screen, y down.
 //! A window handle is its `windowNumber`: a stale one matches nothing.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 
 use dispatch2::DispatchQueue;
-use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObject, ProtocolObject};
+use objc2::{AnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSApplication, NSDragOperation, NSDraggingContext, NSDraggingItem, NSDraggingSession, NSDraggingSource,
+    NSEvent, NSEventType, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
     NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
-use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{
+    NSArray, NSData, NSObjectProtocol, NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSURL,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
+use super::DragEnd;
 use crate::geometry::PxRect;
 
 #[derive(Debug, thiserror::Error)]
@@ -86,8 +91,152 @@ pub fn copy_text(text: &str) -> Result<(), PlatformError> {
     write_text(&NSPasteboard::generalPasteboard(), text)
 }
 
-pub fn drag_files(_hwnd: isize, _files: &[PathBuf]) -> Result<(), PlatformError> {
-    Err(PlatformError::Unavailable)
+/// Side of the icon that follows the cursor, in points.
+const DRAG_ICON: f64 = 64.0;
+
+/// A dragged file can only be copied, in this app as in any other.
+fn drag_operations(_context: NSDraggingContext) -> NSDragOperation {
+    NSDragOperation::Copy
+}
+
+/// One dragging item per file still there, its icon centred on `at` (view coordinates).
+fn dragging_items(files: &[PathBuf], at: NSPoint) -> Vec<Retained<NSDraggingItem>> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    let size = NSSize::new(DRAG_ICON, DRAG_ICON);
+    let frame = NSRect::new(NSPoint::new(at.x - DRAG_ICON / 2.0, at.y - DRAG_ICON / 2.0), size);
+    let item = |file: &PathBuf| {
+        let url = NSURL::from_file_path(file).filter(|_| file.exists())?;
+        let icon = workspace.iconForFile(&*url.path()?);
+        icon.setSize(size);
+        let writer: &ProtocolObject<dyn NSPasteboardWriting> = ProtocolObject::from_ref(&*url);
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), writer);
+        // SAFETY: an NSImage is a valid content for a dragging item.
+        unsafe { item.setDraggingFrame_contents(frame, Some(&icon)) };
+        Some(item)
+    };
+    let items = files.iter().filter_map(|file| {
+        item(file).or_else(|| {
+            log::warn!("cannot drag {}", file.display());
+            None
+        })
+    });
+    items.collect()
+}
+
+/// A left button event at `at` (window coordinates) that AppKit did not send.
+fn mouse_event(kind: NSEventType, at: NSPoint, window: isize) -> Option<Retained<NSEvent>> {
+    // The held modifiers: winit takes them from every mouse event it gets.
+    NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        kind,
+        at,
+        NSEvent::modifierFlags_class(),
+        NSProcessInfo::processInfo().systemUptime(),
+        window,
+        None,
+        0,
+        1,
+        1.0,
+    )
+}
+
+/// `at` held one point inside `bounds`, and whether it had to be moved.
+fn release_point(at: NSPoint, bounds: NSRect) -> (NSPoint, bool) {
+    // A point of margin: winit drops a `-0.0` left by the conversions as negative.
+    // Not `clamp`, which panics on reversed limits: this runs under an AppKit callback.
+    let x = at.x.max(bounds.origin.x + 1.0).min(bounds.origin.x + bounds.size.width - 1.0);
+    let y = at.y.max(bounds.origin.y + 1.0).min(bounds.origin.y + bounds.size.height - 1.0);
+    (NSPoint::new(x, y), x != at.x || y != at.y)
+}
+
+/// Tells winit the button is up in the window `number`: the drag session swallowed the release.
+fn release_button(number: isize, screen: NSPoint) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let Some(window) = NSApplication::sharedApplication(mtm).windowWithWindowNumber(number) else { return };
+    let Some(view) = window.contentView() else { return };
+    let cursor = view.convertPoint_fromView(window.convertPointFromScreen(screen), None);
+    // Outside the view winit drops the position, and egui the release of a pointer it believes gone.
+    let (at, outside) = release_point(cursor, view.bounds());
+    let Some(up) = mouse_event(NSEventType::LeftMouseUp, view.convertPoint_toView(at, None), number) else { return };
+    // To the view, not through the window, whose routing depends on a mouse down the session took over.
+    view.mouseUp(&up);
+    if outside {
+        view.mouseExited(&up);
+    }
+}
+
+struct Dragging {
+    window: isize,
+    end: DragEnd,
+}
+
+define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements and `DragSource` does not implement `Drop`.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "ImageMozDragSource"]
+    #[ivars = Dragging]
+    struct DragSource;
+
+    unsafe impl NSObjectProtocol for DragSource {}
+
+    unsafe impl NSDraggingSource for DragSource {
+        #[unsafe(method(draggingSession:sourceOperationMaskForDraggingContext:))]
+        fn operation_mask(&self, _session: &NSDraggingSession, context: NSDraggingContext) -> NSDragOperation {
+            drag_operations(context)
+        }
+
+        #[unsafe(method(draggingSession:endedAtPoint:operation:))]
+        fn ended(&self, _session: &NSDraggingSession, at: NSPoint, _operation: NSDragOperation) {
+            let Dragging { window, end } = self.ivars();
+            end.finish();
+            release_button(*window, at);
+        }
+    }
+);
+
+impl DragSource {
+    fn new(mtm: MainThreadMarker, dragging: Dragging) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(dragging);
+        // SAFETY: `init` of `NSObject`.
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+thread_local! {
+    /// AppKit does not promise to retain a dragging source: each is kept until its drag has ended.
+    static DRAG_SOURCES: RefCell<Vec<Retained<DragSource>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Starts a copy-only drag of `files` from the window `hwnd` and returns at once.
+///
+/// Call it while the button is held; the returned [`DragEnd`] finishes when the drag does.
+pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<DragEnd, PlatformError> {
+    if files.is_empty() {
+        return Err(PlatformError::FormatMissing);
+    }
+    let mtm = MainThreadMarker::new().ok_or(PlatformError::Unavailable)?;
+    let window = NSApplication::sharedApplication(mtm).windowWithWindowNumber(hwnd);
+    let window = window.ok_or(PlatformError::Unavailable)?;
+    let view = window.contentView().ok_or(PlatformError::Unavailable)?;
+    let at = window.convertPointFromScreen(NSEvent::mouseLocation());
+    let items = dragging_items(files, view.convertPoint_fromView(at, None));
+    if items.is_empty() {
+        return Err(PlatformError::FormatMissing);
+    }
+    // The frame is not drawn inside a mouse event, and a session has to start from one.
+    let event = mouse_event(NSEventType::LeftMouseDragged, at, hwnd).ok_or(PlatformError::Unavailable)?;
+    let end = DragEnd::default();
+    let source = DragSource::new(mtm, Dragging { window: hwnd, end: end.clone() });
+    view.beginDraggingSessionWithItems_event_source(
+        &NSArray::from_retained_slice(&items),
+        &event,
+        ProtocolObject::from_ref(&*source),
+    );
+    DRAG_SOURCES.with_borrow_mut(|sources| {
+        sources.retain(|source| source.ivars().end.ended_at().is_none());
+        sources.push(source);
+    });
+    Ok(end)
 }
 
 /// Opens `path` with its default application; failures are logged, never raised.
@@ -254,6 +403,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use image::{Rgba, RgbaImage};
+    use objc2::{ClassType, sel};
     use objc2_app_kit::NSPasteboardTypeFileURL;
 
     use super::*;
@@ -374,6 +524,72 @@ mod tests {
         // SAFETY: an AppKit constant, never written.
         let read = board.0.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
         assert_eq!(read.to_string(), "kept");
+    }
+
+    #[test]
+    fn a_dragged_file_can_only_be_copied() {
+        for context in [NSDraggingContext::OutsideApplication, NSDraggingContext::WithinApplication] {
+            assert_eq!(drag_operations(context), NSDragOperation::Copy);
+        }
+    }
+
+    /// A debug build also rejects, at registration, a selector the protocol does not have.
+    #[test]
+    fn the_dragging_source_answers_both_questions_appkit_asks() {
+        let class = DragSource::class();
+        assert!(class.instance_method(sel!(draggingSession:sourceOperationMaskForDraggingContext:)).is_some());
+        assert!(class.instance_method(sel!(draggingSession:endedAtPoint:operation:)).is_some());
+    }
+
+    #[test]
+    fn dragging_items_leave_missing_files_out_and_give_back_the_same_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new();
+        let mut asked = files(dir.path(), &["\u{e9} a.png", "b #2 100%.png"]);
+        let present = asked.clone();
+        asked.insert(1, dir.path().join("gone.png"));
+        let items = dragging_items(&asked, NSPoint::new(100.0, 50.0));
+        assert_eq!(items.len(), 2);
+        let frame = NSRect::new(NSPoint::new(68.0, 18.0), NSSize::new(64.0, 64.0));
+        assert!(items.iter().all(|item| item.draggingFrame() == frame));
+        let writers: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> = items
+            .iter()
+            .map(|item| ProtocolObject::from_retained(item.item().downcast::<NSURL>().unwrap()))
+            .collect();
+        assert!(board.0.writeObjects(&NSArray::from_retained_slice(&writers)));
+        // What winit reads on a drop; the paths must match byte for byte for `is_own_drop`.
+        // SAFETY: an AppKit constant, never written.
+        #[allow(deprecated)]
+        let kind = unsafe { objc2_app_kit::NSFilenamesPboardType };
+        let names = board.0.propertyListForType(kind).unwrap().downcast::<NSArray>().unwrap();
+        let dropped: Vec<PathBuf> =
+            names.iter().map(|name| PathBuf::from(name.downcast::<NSString>().unwrap().to_string())).collect();
+        assert_eq!(dropped, present);
+    }
+
+    #[test]
+    fn nothing_to_drag_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dragging_items(&[dir.path().join("gone.png")], NSPoint::new(0.0, 0.0)).is_empty());
+        assert!(matches!(drag_files(0, &[]), Err(PlatformError::FormatMissing)));
+    }
+
+    #[test]
+    fn a_synthesized_event_is_a_left_button_one_of_its_window() {
+        let event = mouse_event(NSEventType::LeftMouseUp, NSPoint::new(12.0, 34.0), 7).unwrap();
+        assert_eq!(event.r#type(), NSEventType::LeftMouseUp);
+        assert_eq!(event.windowNumber(), 7);
+        assert_eq!(event.buttonNumber(), 0);
+        assert_eq!(event.locationInWindow(), NSPoint::new(12.0, 34.0));
+    }
+
+    #[test]
+    fn a_release_outside_the_view_is_reported_on_its_edge() {
+        let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(800.0, 600.0));
+        let inside = NSPoint::new(10.0, 599.0);
+        assert_eq!(release_point(inside, bounds), (inside, false));
+        assert_eq!(release_point(NSPoint::new(-5.0, 700.0), bounds), (NSPoint::new(1.0, 599.0), true));
+        assert_eq!(release_point(NSPoint::new(900.0, -0.0), bounds), (NSPoint::new(799.0, 1.0), true));
     }
 
     #[test]

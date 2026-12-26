@@ -19,7 +19,7 @@ use crate::layout::{Dir, LayoutKind};
 use crate::library::{Entry, Filter};
 use crate::model::gpu::ModelRenderer;
 use crate::model::offscreen::build_renderer;
-use crate::platform;
+use crate::platform::{self, DragEnd};
 use crate::preview::{self, PreviewState};
 use crate::scratchpads::{self, CACHE_FILE, ScanRequest};
 use crate::tab::{FolderIssue, OpenTarget, SCRATCHPADS_ROOT, Tab, WindowState, absolute, wake};
@@ -239,8 +239,8 @@ pub struct ImageMozApp {
     drag: Option<TabDrag>,
     /// Files to drag out of a window once its frame is built.
     drag_out: Option<(WindowId, Vec<PathBuf>)>,
-    /// What was dragged out last, and when that drag ended.
-    dragged_out: Option<(Vec<PathBuf>, Instant)>,
+    /// What was dragged out last, and when that drag ends.
+    dragged_out: Option<(Vec<PathBuf>, DragEnd)>,
     icon: Option<Arc<IconData>>,
     /// Desktop units per point a new window starts with, used to turn stored bounds into points.
     scale: f32,
@@ -807,10 +807,10 @@ impl ImageMozApp {
         let Some((window, files)) = self.drag_out.take() else { return };
         let hwnd = self.windows.get(window).and_then(|w| w.hwnd).or_else(platform::foreground_own_window);
         let Some(hwnd) = hwnd.filter(|_| platform::primary_button_down()) else { return };
-        if let Err(e) = platform::drag_files(hwnd, &files) {
-            self.notify(ctx, window, format!("Glisser impossible : {e}"));
+        match platform::drag_files(hwnd, &files) {
+            Ok(end) => self.dragged_out = Some((files, end)),
+            Err(e) => self.notify(ctx, window, format!("Glisser impossible : {e}")),
         }
-        self.dragged_out = Some((files, Instant::now()));
         ctx.request_repaint();
     }
 
@@ -871,8 +871,7 @@ impl ImageMozApp {
     fn handle_input(&mut self, ctx: &Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for path in dropped {
-            let own = self.dragged_out.as_ref().is_some_and(|(files, at)| at.elapsed() < OWN_DROP_FOR && files.contains(&path));
-            if own {
+            if is_own_drop(self.dragged_out.as_ref(), &path) {
                 continue;
             }
             self.open_path(ctx, &path);
@@ -1364,6 +1363,13 @@ impl ImageMozApp {
             self.config_dirty = true;
         }
     }
+}
+
+/// Whether `path` comes from our own drag out, still running or just over.
+fn is_own_drop(dragged: Option<&(Vec<PathBuf>, DragEnd)>, path: &Path) -> bool {
+    dragged.is_some_and(|(files, end)| {
+        end.ended_at().is_none_or(|at| at.elapsed() < OWN_DROP_FOR) && files.iter().any(|file| file == path)
+    })
 }
 
 /// The bitmap that goes on the clipboard next to the files.
@@ -1970,6 +1976,17 @@ mod tests {
         assert_eq!(builder.inner_size, Some(vec2(1000.0, 600.0)));
         let default = window_builder("t".into(), None, 1.5, None);
         assert_eq!((default.position, default.inner_size), (None, Some(vec2(1200.0, 800.0))));
+    }
+
+    #[test]
+    fn our_own_files_are_ignored_while_and_just_after_they_are_dragged() {
+        let (file, other) = (PathBuf::from("/a.png"), Path::new("/b.png"));
+        let dragged = (vec![file.clone()], DragEnd::default());
+        assert!(is_own_drop(Some(&dragged), &file), "the drop comes before the end of the drag");
+        assert!(!is_own_drop(Some(&dragged), other));
+        dragged.1.finish();
+        assert!(is_own_drop(Some(&dragged), &file));
+        assert!(!is_own_drop(None, &file));
     }
 
     #[test]

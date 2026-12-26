@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use super::DragEnd;
 use crate::geometry::PxRect;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -264,7 +265,7 @@ fn file_data_object(files: &[PathBuf]) -> Result<IDataObject, PlatformError> {
 /// Runs a copy-only drag of `files` out of the window `hwnd` until the button comes up.
 ///
 /// Blocks in a modal loop, on the thread that initialized OLE.
-pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
+pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<DragEnd, PlatformError> {
     let object = file_data_object(files)?;
     let hwnd = to_handle(hwnd);
     let dragged = unsafe { SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY) };
@@ -277,7 +278,9 @@ pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
         }
     }
     dragged?;
-    Ok(())
+    let end = DragEnd::default();
+    end.finish();
+    Ok(end)
 }
 
 /// Opens `path` with its default application; failures are logged, never raised.
