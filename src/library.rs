@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::io;
@@ -348,16 +348,19 @@ pub struct Library {
     entries: HashMap<OsString, Entry>,
     /// Folded path to `Entry::path`, for the other spellings.
     spellings: HashMap<PathBuf, OsString>,
+    /// Folded folders that hold entries, with how many, to answer "is anything under this path".
+    folders: BTreeMap<PathBuf, usize>,
 }
 
 impl Library {
     pub fn new(root: PathBuf, recursive: bool) -> Self {
-        Self { root, recursive, entries: HashMap::new(), spellings: HashMap::new() }
+        Self { root, recursive, entries: HashMap::new(), spellings: HashMap::new(), folders: BTreeMap::new() }
     }
 
     pub fn replace_all(&mut self, entries: Vec<Entry>) {
         self.entries = HashMap::with_capacity(entries.len());
         self.spellings = HashMap::with_capacity(entries.len());
+        self.folders.clear();
         for entry in entries {
             self.insert(entry);
         }
@@ -391,8 +394,41 @@ impl Library {
         let removed: Vec<Entry> = keys.iter().filter_map(|k| self.entries.remove(k)).collect();
         for entry in &removed {
             self.spellings.remove(&entry.folded);
+            self.uncount(entry);
         }
         removed
+    }
+
+    /// Takes out what is listed under `path`, a folder that is gone or moved away. Cheap when
+    /// nothing is listed there, which is the case of a temporary file that was renamed.
+    pub fn remove_under(&mut self, path: &Path) -> Vec<Entry> {
+        let dir = map_key(path);
+        let listed = self.folders.range(dir.clone()..).next().is_some_and(|(folder, _)| folder.starts_with(&dir));
+        // Still a folder: it came back before this was applied.
+        if !listed || path.is_dir() {
+            return Vec::new();
+        }
+        self.remove_where(|e| e.folded.starts_with(&dir))
+    }
+
+    fn count(&mut self, entry: &Entry) {
+        let Some(folder) = entry.folded.parent() else { return };
+        match self.folders.get_mut(folder) {
+            Some(held) => *held += 1,
+            None => {
+                self.folders.insert(folder.to_path_buf(), 1);
+            }
+        }
+    }
+
+    fn uncount(&mut self, entry: &Entry) {
+        let Some(folder) = entry.folded.parent() else { return };
+        if let Some(held) = self.folders.get_mut(folder) {
+            *held -= 1;
+            if *held == 0 {
+                self.folders.remove(folder);
+            }
+        }
     }
 
     /// The `rel_dir` a file at `path` would be listed under; `None` outside the folder.
@@ -403,12 +439,16 @@ impl Library {
     /// Adds `entry`, replacing any other spelling of the same file.
     fn insert(&mut self, entry: Entry) {
         let listed = entry.path.as_os_str().to_owned();
+        self.count(&entry);
         if let Some(old) = self.spellings.insert(entry.folded.clone(), listed.clone())
             && old != listed
+            && let Some(replaced) = self.entries.remove(&old)
         {
-            self.entries.remove(&old);
+            self.uncount(&replaced);
         }
-        self.entries.insert(listed, entry);
+        if let Some(replaced) = self.entries.insert(listed, entry) {
+            self.uncount(&replaced);
+        }
     }
 
     /// Returns true when a new entry was added. `Rescan` is the caller's job.
@@ -416,8 +456,10 @@ impl Library {
         match change {
             FsChange::Rescan => false,
             FsChange::Remove(p) => {
-                if let Some(exact) = self.spellings.remove(&map_key(p)) {
-                    self.entries.remove(&exact);
+                if let Some(exact) = self.spellings.remove(&map_key(p))
+                    && let Some(removed) = self.entries.remove(&exact)
+                {
+                    self.uncount(&removed);
                 }
                 false
             }
@@ -730,6 +772,41 @@ mod tests {
         let rules = Ignored::new(&["realp/chrome-*".to_owned()]);
         let found = scan_in_batches(&root, true, &rules, &AtomicBool::new(false), None, |_| {}).unwrap();
         assert_eq!(found.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b.png"]);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_takes_what_it_listed_and_nothing_else() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        for file in ["a.png", "Gone/b.png", "Gone/deep/c.png", "Gone-not/d.png", "kept/e.png"] {
+            touch(&root.join(file), 10);
+        }
+        let mut lib = lib_of(root, true);
+        // Still there, and a path nothing is listed under: nothing goes.
+        assert!(lib.remove_under(&root.join("Gone")).is_empty());
+        assert!(lib.remove_under(&root.join("a.tmp")).is_empty());
+        fs::remove_dir_all(root.join("Gone")).unwrap();
+        let mut gone: Vec<_> = lib.remove_under(&root.join("gone")).into_iter().map(|e| e.name).collect();
+        gone.sort();
+        assert_eq!(gone, ["b.png", "c.png"]);
+        assert_eq!(lib.len(), 3);
+        assert!(lib.remove_under(&root.join("Gone")).is_empty());
+    }
+
+    #[test]
+    fn folder_counts_follow_every_way_in_and_out() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        touch(&root.join("sub/a.png"), 10);
+        let mut lib = lib_of(root, true);
+        lib.extend(scan(root, true).unwrap());
+        lib.apply(&FsChange::Upsert(root.join("sub/a.png")), Instant::now());
+        lib.apply(&FsChange::Remove(root.join("sub/a.png")), Instant::now());
+        assert!(lib.folders.is_empty());
+        lib.replace_all(scan(root, true).unwrap());
+        assert_eq!(lib.folders.values().copied().collect::<Vec<_>>(), [1]);
+        lib.remove_where(|_| true);
+        assert!(lib.folders.is_empty());
     }
 
     #[test]

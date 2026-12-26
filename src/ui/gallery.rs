@@ -818,12 +818,24 @@ impl Gallery {
 
     /// Applies a watcher change, releasing the pipeline state of the entry it replaces or drops.
     pub fn apply_change(&mut self, thumbs: &mut Thumbs, library: &mut Library, change: &FsChange, now: Instant) {
+        let mut listed = false;
         if let FsChange::Upsert(path) | FsChange::Remove(path) = change
             && let Some(old) = library.get(path)
         {
             self.forget_entry(thumbs, old);
+            listed = true;
         }
         let added = library.apply(change, now);
+        if let FsChange::Remove(path) = change {
+            // It may have been a folder, gone with what it held.
+            let under = library.remove_under(path);
+            for entry in &under {
+                self.forget_entry(thumbs, entry);
+            }
+            if !listed && under.is_empty() {
+                return;
+            }
+        }
         if let (true, FsChange::Upsert(path)) = (added, change)
             && let Some(entry) = library.get(path)
         {
