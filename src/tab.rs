@@ -454,7 +454,7 @@ impl Tab {
                 FsChange::Rescan => {
                     self.rescan_wanted = true;
                     // The opened folder itself came or went: that cannot wait out a rest.
-                    self.rescan_asked |= self.root.is_dir() == self.folder_issue.is_some();
+                    self.rescan_asked |= self.root.is_dir() == (self.folder_issue == Some(FolderIssue::Missing));
                 }
                 change if self.scan.is_some() => self.deferred.push(change),
                 change => self.apply_change(thumbs, &change),
