@@ -23,6 +23,16 @@ use crate::watcher::FolderWatcher;
 
 type ScanResult = io::Result<Vec<Entry>>;
 
+/// Rest the watcher's rescans give the disk, as a multiple of what the last scan took.
+const RESCAN_REST: u32 = 4;
+const MIN_RESCAN_REST: Duration = Duration::from_secs(1);
+const MAX_RESCAN_REST: Duration = Duration::from_secs(30);
+
+/// How long after a scan that took `took` the next one the watcher asks for may start.
+fn rescan_rest(took: Duration) -> Duration {
+    (took * RESCAN_REST).clamp(MIN_RESCAN_REST, MAX_RESCAN_REST)
+}
+
 /// Delay before a first scan shows what it has found so far.
 const FIRST_BATCH_AFTER: Duration = Duration::from_millis(100);
 
@@ -36,6 +46,7 @@ enum Scanned {
 /// A running scan; dropping it stops the walk.
 struct Scan {
     results: Receiver<Scanned>,
+    started: Instant,
     stop: Arc<AtomicBool>,
 }
 
@@ -151,6 +162,10 @@ pub struct Tab {
     scan: Option<Scan>,
     scan_is_initial: bool,
     rescan_wanted: bool,
+    /// The user asked for the wanted rescan, so it does not wait.
+    rescan_asked: bool,
+    /// Earliest start of a wanted rescan: folders that keep appearing must not chain them.
+    rescan_not_before: Instant,
     /// Changes received while a scan runs; replayed on top of its result.
     deferred: Vec<FsChange>,
 }
@@ -198,6 +213,8 @@ impl Tab {
             scan: None,
             scan_is_initial: true,
             rescan_wanted: false,
+            rescan_asked: false,
+            rescan_not_before: Instant::now(),
             deferred: Vec::new(),
         }
     }
@@ -215,6 +232,7 @@ impl Tab {
         self.pending_select = None;
         self.deferred.clear();
         self.rescan_wanted = false;
+        self.rescan_asked = false;
         self.folder_issue = None;
         self.gallery.reset(thumbs);
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -258,6 +276,7 @@ impl Tab {
     /// F5: rescan, and give failed tiles another attempt.
     pub fn refresh(&mut self, thumbs: &mut Thumbs) {
         self.rescan_wanted = true;
+        self.rescan_asked = true;
         self.gallery.retry_failed(thumbs, &mut self.library);
     }
 
@@ -299,7 +318,7 @@ impl Tab {
             let _ = tx.send(Scanned::Done(rest));
             wake();
         });
-        self.scan = Some(Scan { results, stop });
+        self.scan = Some(Scan { results, stop, started: Instant::now() });
     }
 
     fn note_arrivals(&mut self, count: usize) {
@@ -383,6 +402,7 @@ impl Tab {
             match scan.results.try_recv() {
                 Ok(Scanned::Found(entries)) => self.gallery.add_entries(&mut self.library, entries),
                 Ok(Scanned::Done(result)) => {
+                    self.rescan_not_before = Instant::now() + rescan_rest(scan.started.elapsed());
                     self.scan = None;
                     self.apply_scan(ctx, thumbs, result);
                 }
@@ -402,8 +422,14 @@ impl Tab {
             }
         }
         if self.rescan_wanted && self.scan.is_none() {
-            self.rescan_wanted = false;
-            self.start_scan(ctx);
+            let rest = self.rescan_not_before.saturating_duration_since(Instant::now());
+            if rest.is_zero() || self.rescan_asked {
+                self.rescan_wanted = false;
+                self.rescan_asked = false;
+                self.start_scan(ctx);
+            } else {
+                ctx.request_repaint_after(rest);
+            }
         }
     }
 
@@ -884,6 +910,40 @@ mod tests {
         tab.apply_change(&mut thumbs, &FsChange::Remove(path));
         tab.reload_rewritten_preview(&ctx);
         assert!(tab.preview.is_none(), "a deleted file closes its preview and stops its sound");
+    }
+
+    #[test]
+    fn the_watcher_cannot_chain_rescans_but_the_user_can_ask_for_one() {
+        let (root, d) = dirs(1);
+        let ctx = Context::default();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
+
+        tab.change_tx.send(FsChange::Rescan).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert!(!tab.is_scanning() && tab.rescan_wanted, "too soon after the last scan");
+        tab.rescan_not_before = Instant::now();
+        tab.pump(&ctx, &mut thumbs);
+        assert!(tab.is_scanning() && !tab.rescan_wanted);
+
+        let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
+        tab.refresh(&mut thumbs);
+        tab.pump(&ctx, &mut thumbs);
+        assert!(tab.is_scanning());
+        tab.refresh(&mut thumbs);
+        while tab.rescan_wanted {
+            tab.pump(&ctx, &mut thumbs);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(tab.is_scanning(), "asked during a scan: runs right after it");
+    }
+
+    #[test]
+    fn a_rescan_rests_in_proportion_to_the_scan() {
+        assert_eq!(rescan_rest(Duration::from_millis(5)), MIN_RESCAN_REST);
+        assert_eq!(rescan_rest(Duration::from_secs(3)), Duration::from_secs(12));
+        assert_eq!(rescan_rest(Duration::from_secs(60)), MAX_RESCAN_REST);
     }
 
     #[test]
