@@ -1,5 +1,5 @@
-use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::formats::{is_supported, type_label};
 use crate::paths::fold;
+use crate::thumbs::{ThumbKey, key_for_folded};
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -28,6 +29,35 @@ pub struct Entry {
     pub no_preview: bool,
     pub error: bool,
     pub arrived_at: Option<Instant>,
+    /// Key of the thumbnail of this version of the file, see `thumbs::key_for`.
+    pub thumb_key: ThumbKey,
+    /// Folded path and lowercase name, computed once: folding on every frame is too slow.
+    pub(crate) folded: PathBuf,
+    pub(crate) sort_name: String,
+}
+
+impl Entry {
+    pub fn new(path: PathBuf, rel_dir: String, mtime: SystemTime, size: u64) -> Self {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let folded = fold(&path.to_string_lossy());
+        Self {
+            thumb_key: key_for_folded(&folded, mtime, size),
+            folded: PathBuf::from(folded),
+            sort_name: name.to_lowercase(),
+            path,
+            rel_dir,
+            name,
+            mtime,
+            created: None,
+            size,
+            dims: None,
+            triangles: None,
+            duration: None,
+            no_preview: false,
+            error: false,
+            arrived_at: None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -94,6 +124,15 @@ pub struct QuickCounts {
     pub types: Vec<(String, usize)>,
 }
 
+/// One section being built, with what sections are sorted on.
+struct Group<'a> {
+    dir: &'a str,
+    lower: String,
+    newest: Option<SystemTime>,
+    total: u64,
+    items: Vec<&'a Entry>,
+}
+
 fn comp_key(c: Component) -> String {
     fold(&c.as_os_str().to_string_lossy())
 }
@@ -121,20 +160,10 @@ pub(crate) fn make_entry(path: &Path, rel_dir: String) -> Option<Entry> {
     if !meta.is_file() {
         return None;
     }
-    Some(Entry {
-        path: path.to_path_buf(),
-        rel_dir,
-        name: path.file_name()?.to_string_lossy().into_owned(),
-        mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
-        created: meta.created().ok(),
-        size: meta.len(),
-        dims: None,
-        triangles: None,
-        duration: None,
-        no_preview: false,
-        error: false,
-        arrived_at: None,
-    })
+    path.file_name()?;
+    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    let created = meta.created().ok();
+    Some(Entry { created, ..Entry::new(path.to_path_buf(), rel_dir, mtime, meta.len()) })
 }
 
 fn walk(root: &Path, dir: &Path, recursive: bool, out: &mut Vec<Entry>) -> io::Result<()> {
@@ -164,16 +193,41 @@ pub fn scan(root: &Path, recursive: bool) -> io::Result<Vec<Entry>> {
 pub struct Library {
     root: PathBuf,
     recursive: bool,
+    /// Keyed by `Entry::path`, so that looking up a listed path needs no folding.
     entries: HashMap<PathBuf, Entry>,
+    /// Folded path to `Entry::path`, for the other spellings.
+    spellings: HashMap<PathBuf, PathBuf>,
 }
 
 impl Library {
     pub fn new(root: PathBuf, recursive: bool) -> Self {
-        Self { root, recursive, entries: HashMap::new() }
+        Self { root, recursive, entries: HashMap::new(), spellings: HashMap::new() }
     }
 
     pub fn replace_all(&mut self, entries: Vec<Entry>) {
-        self.entries = entries.into_iter().map(|e| (map_key(&e.path), e)).collect();
+        self.entries = HashMap::with_capacity(entries.len());
+        self.spellings = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            self.insert(entry);
+        }
+    }
+
+    /// Adds `entry`, replacing any other spelling of the same file.
+    fn insert(&mut self, entry: Entry) {
+        if let Some(old) = self.spellings.insert(entry.folded.clone(), entry.path.clone())
+            && old != entry.path
+        {
+            self.entries.remove(&old);
+        }
+        self.entries.insert(entry.path.clone(), entry);
+    }
+
+    /// The key `path` is listed under.
+    fn listed<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
+        if self.entries.contains_key(path) {
+            return Some(path);
+        }
+        self.spellings.get(&map_key(path)).map(PathBuf::as_path)
     }
 
     /// Returns true when a new entry was added. `Rescan` is the caller's job.
@@ -181,7 +235,9 @@ impl Library {
         match change {
             FsChange::Rescan => false,
             FsChange::Remove(p) => {
-                self.entries.remove(&map_key(p));
+                if let Some(exact) = self.spellings.remove(&map_key(p)) {
+                    self.entries.remove(&exact);
+                }
                 false
             }
             FsChange::Upsert(p) => {
@@ -192,8 +248,7 @@ impl Library {
                 if !self.recursive && !rel.is_empty() {
                     return false;
                 }
-                let key = map_key(p);
-                if let Some(e) = self.entries.get_mut(&key) {
+                if let Some(e) = self.get_mut(p) {
                     if let Ok(m) = p.metadata() {
                         e.mtime = m.modified().unwrap_or(e.mtime);
                         e.created = m.created().ok().or(e.created);
@@ -204,22 +259,26 @@ impl Library {
                     e.duration = None;
                     e.no_preview = false;
                     e.error = false;
+                    e.thumb_key = key_for_folded(&e.folded.to_string_lossy(), e.mtime, e.size);
                     return false;
                 }
                 let Some(mut e) = make_entry(p, rel) else { return false };
                 e.arrived_at = Some(now);
-                self.entries.insert(key, e);
+                self.insert(e);
                 true
             }
         }
     }
 
     pub fn get(&self, path: &Path) -> Option<&Entry> {
-        self.entries.get(&map_key(path))
+        self.entries.get(self.listed(path)?)
     }
 
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut Entry> {
-        self.entries.get_mut(&map_key(path))
+        if let Some(exact) = self.spellings.get(&map_key(path)).filter(|_| !self.entries.contains_key(path)) {
+            return self.entries.get_mut(exact);
+        }
+        self.entries.get_mut(path)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
@@ -244,11 +303,15 @@ impl Library {
     /// Counts for the quick-filter chips; `since` is the start of today.
     pub fn quick_counts(&self, since: SystemTime) -> QuickCounts {
         let mut today = 0;
-        let mut by_type: HashMap<String, usize> = HashMap::new();
+        let mut by_extension: HashMap<Option<&OsStr>, (&Path, usize)> = HashMap::new();
         for e in self.entries.values() {
             today += usize::from(e.mtime >= since || e.created.is_some_and(|c| c >= since));
-            if let Some(label) = type_label(&e.path) {
-                *by_type.entry(label).or_default() += 1;
+            by_extension.entry(e.path.extension()).or_insert((&e.path, 0)).1 += 1;
+        }
+        let mut by_type: HashMap<String, usize> = HashMap::new();
+        for (path, count) in by_extension.into_values() {
+            if let Some(label) = type_label(path) {
+                *by_type.entry(label).or_default() += count;
             }
         }
         let mut types: Vec<_> = by_type.into_iter().collect();
@@ -263,35 +326,46 @@ impl Library {
         for e in self.entries.values().filter(|e| filter.matches(e, &needle)) {
             groups.entry(if flat { "" } else { e.rel_dir.as_str() }).or_default().push(e);
         }
-        let mut sections: Vec<(&str, Vec<&Entry>)> = groups.into_iter().collect();
-        for (_, items) in &mut sections {
-            match sort {
-                SortOrder::DateDesc => items.sort_by_key(|e| (Reverse(e.mtime), e.name.to_lowercase())),
-                SortOrder::DateAsc => items.sort_by_key(|e| (e.mtime, e.name.to_lowercase())),
-                SortOrder::NameAsc => items.sort_by_key(|e| e.name.to_lowercase()),
-                SortOrder::NameDesc => items.sort_by_key(|e| Reverse(e.name.to_lowercase())),
-                SortOrder::SizeDesc => items.sort_by_key(|e| (Reverse(e.size), e.name.to_lowercase())),
-                SortOrder::SizeAsc => items.sort_by_key(|e| (e.size, e.name.to_lowercase())),
-            }
-        }
-        let newest = |items: &[&Entry]| items.iter().map(|e| e.mtime).max();
-        let total = |items: &[&Entry]| items.iter().map(|e| e.size).sum::<u64>();
-        sections.sort_by(|(da, a), (db, b)| {
-            (!da.is_empty()).cmp(&!db.is_empty()).then_with(|| match sort {
-                SortOrder::DateDesc => newest(b).cmp(&newest(a)),
-                SortOrder::DateAsc => newest(a).cmp(&newest(b)),
-                SortOrder::NameAsc => da.to_lowercase().cmp(&db.to_lowercase()),
-                SortOrder::NameDesc => db.to_lowercase().cmp(&da.to_lowercase()),
-                SortOrder::SizeDesc => total(b).cmp(&total(a)),
-                SortOrder::SizeAsc => total(a).cmp(&total(b)),
+        let mut sections: Vec<Group> = groups
+            .into_iter()
+            .map(|(dir, mut items)| {
+                items.sort_unstable_by(|a, b| {
+                    let name = || a.sort_name.cmp(&b.sort_name);
+                    match sort {
+                        SortOrder::DateDesc => b.mtime.cmp(&a.mtime).then_with(name),
+                        SortOrder::DateAsc => a.mtime.cmp(&b.mtime).then_with(name),
+                        SortOrder::NameAsc => name(),
+                        SortOrder::NameDesc => name().reverse(),
+                        SortOrder::SizeDesc => b.size.cmp(&a.size).then_with(name),
+                        SortOrder::SizeAsc => a.size.cmp(&b.size).then_with(name),
+                    }
+                    .then_with(|| a.path.cmp(&b.path))
+                });
+                Group {
+                    dir,
+                    lower: dir.to_lowercase(),
+                    newest: items.iter().map(|e| e.mtime).max(),
+                    total: items.iter().map(|e| e.size).sum(),
+                    items,
+                }
             })
-            .then_with(|| da.cmp(db))
+            .collect();
+        sections.sort_unstable_by(|a, b| {
+            (!a.dir.is_empty()).cmp(&!b.dir.is_empty()).then_with(|| match sort {
+                SortOrder::DateDesc => b.newest.cmp(&a.newest),
+                SortOrder::DateAsc => a.newest.cmp(&b.newest),
+                SortOrder::NameAsc => a.lower.cmp(&b.lower),
+                SortOrder::NameDesc => b.lower.cmp(&a.lower),
+                SortOrder::SizeDesc => b.total.cmp(&a.total),
+                SortOrder::SizeAsc => a.total.cmp(&b.total),
+            })
+            .then_with(|| a.dir.cmp(b.dir))
         });
         sections
             .into_iter()
-            .map(|(d, items)| Section {
-                rel_dir: d.to_string(),
-                items: items.into_iter().map(|e| e.path.clone()).collect(),
+            .map(|g| Section {
+                rel_dir: g.dir.to_string(),
+                items: g.items.into_iter().map(|e| e.path.clone()).collect(),
             })
             .collect()
     }
@@ -481,20 +555,8 @@ mod tests {
             if secs >= 0 { noon() + d } else { noon() - d }
         };
         let entries = files.iter().map(|(name, m, c)| {
-            Entry {
-                path: PathBuf::from(name),
-                rel_dir: String::new(),
-                name: (*name).to_owned(),
-                mtime: time(*m),
-                created: c.map(time),
-                size: 1,
-                dims: None,
-                triangles: None,
-                duration: None,
-                no_preview: false,
-                error: false,
-                arrived_at: None,
-            }
+            let entry = Entry::new(PathBuf::from(name), String::new(), time(*m), 1);
+            Entry { created: c.map(time), ..entry }
         });
         let mut lib = Library::new(PathBuf::new(), false);
         lib.replace_all(entries.collect());

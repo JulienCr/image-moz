@@ -267,20 +267,8 @@ mod tests {
     use std::path::PathBuf;
 
     fn entry(size: u64, dims: Option<(u32, u32)>, rel_dir: &str) -> Entry {
-        Entry {
-            path: PathBuf::from("a.png"),
-            rel_dir: rel_dir.to_string(),
-            name: "a.png".to_string(),
-            mtime: SystemTime::UNIX_EPOCH,
-            created: None,
-            size,
-            dims,
-            triangles: None,
-            duration: None,
-            no_preview: false,
-            error: false,
-            arrived_at: None,
-        }
+        let entry = Entry::new(PathBuf::from("a.png"), rel_dir.to_string(), SystemTime::UNIX_EPOCH, size);
+        Entry { dims, ..entry }
     }
 
     #[test]

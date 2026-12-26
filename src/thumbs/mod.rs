@@ -17,13 +17,17 @@ pub struct ThumbKey(pub u64);
 /// Stable cache key: FNV-1a 64 over the folded path, mtime nanos and size.
 /// Implemented inline because `DefaultHasher` is not stable across Rust versions.
 pub fn key_for(path: &Path, mtime: SystemTime, size: u64) -> ThumbKey {
+    key_for_folded(&fold(&path.to_string_lossy()), mtime, size)
+}
+
+/// [`key_for`] on a path already folded.
+pub(crate) fn key_for_folded(folded: &str, mtime: SystemTime, size: u64) -> ThumbKey {
     const OFFSET: u64 = 0xcbf29ce484222325;
     const PRIME: u64 = 0x100000001b3;
     let nanos = mtime
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let folded = fold(&path.to_string_lossy());
     let mut hash = OFFSET;
     for byte in folded
         .as_bytes()

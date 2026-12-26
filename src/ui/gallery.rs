@@ -16,13 +16,13 @@ use eframe::egui::{
 use super::theme::{self, Palette, icons};
 use super::status;
 use crate::formats;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::layout::{self, BentoRule, Layout, LayoutItem, LayoutKind, LayoutSection};
 use crate::library::{Entry, Filter, FsChange, Library, QuickCounts, Section, SortOrder};
 use crate::paths::fold;
 use crate::selection::Selection;
 use crate::thumbs::{
-    DiskCache, ThumbJob, ThumbKey, ThumbOutcome, ThumbPipeline, ThumbResult, key_for,
+    DiskCache, ThumbJob, ThumbKey, ThumbOutcome, ThumbPipeline, ThumbResult,
 };
 
 const MIN_TEXTURES: usize = 400;
@@ -607,7 +607,7 @@ impl Thumbs {
             let mut claimed = false;
             for (library, gallery) in tabs.iter_mut() {
                 let current = library.get_mut(&result.path);
-                let Some(entry) = current.filter(|e| key_for(&e.path, e.mtime, e.size) == result.key) else {
+                let Some(entry) = current.filter(|e| e.thumb_key == result.key) else {
                     continue;
                 };
                 claimed = true;
@@ -779,9 +779,8 @@ impl Gallery {
 
     /// The entry is about to be modified, removed or re-read: let its thumb and dims be redone.
     pub fn forget_entry(&mut self, thumbs: &mut Thumbs, entry: &Entry) {
-        let key = key_for(&entry.path, entry.mtime, entry.size);
-        thumbs.pipeline.forget(key);
-        thumbs.textures.remove(key);
+        thumbs.pipeline.forget(entry.thumb_key);
+        thumbs.textures.remove(entry.thumb_key);
         self.last_wanted = None;
     }
 
@@ -803,9 +802,9 @@ impl Gallery {
 
     /// Swaps in a rescan result; entries it no longer contains (or contains changed) are forgotten.
     pub fn replace_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
-        let kept: HashSet<ThumbKey> = entries.iter().map(|e| key_for(&e.path, e.mtime, e.size)).collect();
+        let kept: HashSet<ThumbKey> = entries.iter().map(|e| e.thumb_key).collect();
         for old in library.iter() {
-            if !kept.contains(&key_for(&old.path, old.mtime, old.size)) {
+            if !kept.contains(&old.thumb_key) {
                 self.forget_entry(thumbs, old);
             }
         }
@@ -821,7 +820,7 @@ impl Gallery {
     pub fn retry_failed(&mut self, thumbs: &mut Thumbs, library: &mut Library) {
         library.clear_errors();
         for entry in library.iter().filter(|e| formats::kind(&e.path) == Some(formats::MediaKind::Model)) {
-            thumbs.invalidate(key_for(&entry.path, entry.mtime, entry.size));
+            thumbs.invalidate(entry.thumb_key);
         }
         thumbs.pipeline.forget_all();
         self.last_wanted = None;
@@ -854,7 +853,9 @@ impl Gallery {
             self.sections_key = Some(sections_key);
         }
         let state = cfg.folder(view.root);
-        let pins = state.map(|s| &s.pins).filter(|p| !p.is_empty());
+        // Folded full paths of the pins: `config::rel_key` per file costs too much here.
+        let folder = PathBuf::from(fold(&view.root.to_string_lossy()));
+        let pins: HashSet<PathBuf> = state.iter().flat_map(|s| &s.pins).map(|pin| folder.join(pin)).collect();
         let collapsed = state.map(|s| &s.collapsed);
         self.items.clear();
         self.order.clear();
@@ -871,9 +872,7 @@ impl Gallery {
                         Some((w, h)) if h > 0 => (w as f32 / h as f32, u64::from(w) * u64::from(h)),
                         _ => (1.0, 0),
                     };
-                    let pinned = pins.is_some_and(|p| {
-                        config::rel_key(view.root, path).is_some_and(|rel| p.contains(&rel))
-                    });
+                    let pinned = pins.contains(&entry.folded);
                     items.push(LayoutItem {
                         id: self.items.len(),
                         aspect,
@@ -881,7 +880,7 @@ impl Gallery {
                         pixels,
                         pinned,
                     });
-                    self.items.push(TileItem { key: key_for(path, entry.mtime, entry.size), pinned });
+                    self.items.push(TileItem { key: entry.thumb_key, pinned });
                     self.order.push(path.clone());
                 }
             }
@@ -917,7 +916,7 @@ impl Gallery {
                 && !e.error
                 && !e.no_preview
             {
-                jobs.push(ThumbJob { path: path.clone(), key: key_for(path, e.mtime, e.size) });
+                jobs.push(ThumbJob { path: path.clone(), key: e.thumb_key });
             }
         }
         thumbs.set_probe(self.id, jobs);
@@ -1175,6 +1174,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::thumbs::key_for;
 
     #[test]
     fn fit_contains_without_cropping() {
@@ -1400,7 +1400,18 @@ mod tests {
         dir: &Path,
         flat: bool,
     ) {
-        let mut config = Config::default();
+        show_with(ctx, thumbs, gallery, library, dir, flat, &mut Config::default());
+    }
+
+    fn show_with(
+        ctx: &Context,
+        thumbs: &mut Thumbs,
+        gallery: &mut Gallery,
+        library: &Library,
+        dir: &Path,
+        flat: bool,
+        config: &mut Config,
+    ) {
         let selection = Selection::default();
         let raw = eframe::egui::RawInput {
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
@@ -1410,7 +1421,7 @@ mod tests {
             let view = View {
                 library,
                 thumbs: &mut *thumbs,
-                config: &mut config,
+                config: &mut *config,
                 sort: SortOrder::NameAsc,
                 recursive: true,
                 flat,
@@ -1420,6 +1431,24 @@ mod tests {
             };
             gallery.show(ui, view);
         });
+    }
+
+    #[test]
+    fn a_pin_marks_its_tile_whatever_the_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Sub")).unwrap();
+        write_image(&dir.path().join("Sub/Cat.png"));
+        write_image(&dir.path().join("dog.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        let mut config = Config::default();
+        assert!(config.toggle_pin(dir.path(), &dir.path().join("sub/cat.PNG")));
+
+        show_with(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false, &mut config);
+        let pinned: Vec<_> = gallery.order().iter().zip(&gallery.items).filter(|(_, i)| i.pinned).collect();
+        assert_eq!(pinned.len(), 1);
+        assert!(pinned[0].0.ends_with("Sub/Cat.png"));
     }
 
     #[test]
