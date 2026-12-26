@@ -1,7 +1,8 @@
 # Distribution
 
-Image Moz se distribue sous la forme d'un installeur Inno Setup 6 qui installe
-l'application pour tous les utilisateurs de la machine.
+Sous Windows, Image Moz se distribue sous la forme d'un installeur Inno Setup 6
+qui installe l'application pour tous les utilisateurs de la machine. Sous macOS,
+chacun construit l'app sur son Mac : voir [macOS](#macos), à la fin.
 
 ## Prérequis
 
@@ -88,3 +89,56 @@ d'installation. Il retire l'exe, le raccourci et les clés de registre ci-dessus
 (uniquement celles créées par l'installeur). La configuration
 (`%APPDATA%\image-moz`) et le cache de miniatures (`%LOCALAPPDATA%\image-moz`)
 de chaque utilisateur sont conservés.
+
+## macOS
+
+L'app n'a ni signature notariée ni téléchargement public. Il faut macOS 14 ou plus
+sur Apple Silicon.
+
+### Prérequis
+
+- Les outils en ligne de commande de Xcode (`xcode-select --install`).
+- `rustup`, avec Rust 1.92 ou plus.
+- `cargo-about` (`cargo install cargo-about --features cli`).
+- `librsvg` (`brew install librsvg`), pour tirer l'icône de `assets/icon.svg`.
+
+### Construire et installer
+
+```sh
+./installer/macos/build.sh
+```
+
+Le script compile en release, assemble `Image Moz.app`, la signe localement
+(`codesign -s -`) et l'installe. Il s'arrête sans rien remplacer si Image Moz
+tourne, ou si `~/.local/bin/moz` appartient à un autre programme.
+
+Il écrit :
+
+- `target/` : la compilation, et dans `target/macos/` les licences tierces et les
+  images de l'icône ;
+- `/Applications/Image Moz.app`, qui remplace la version installée. L'app contient
+  ses licences (`LICENSE`, `THIRD-PARTY-LICENSES.txt`, établi à partir de
+  `installer/macos/about.toml`) ;
+- `~/.local/bin/moz`. Ce dossier doit être dans le `PATH`.
+
+Il enregistre ensuite l'app auprès de macOS, ce qui ajoute « Ouvrir avec » sur les
+formats pris en charge et le service « Ouvrir dans Image Moz » sur les dossiers.
+L'application par défaut ne change pas.
+
+`moz` résout les liens symboliques : un dossier atteint par un lien s'ouvre sous le
+nom de sa cible.
+
+### Accès aux dossiers après une mise à jour
+
+La signature locale change à chaque construction. macOS peut donc redemander
+l'accès à Bureau, Documents et Téléchargements après une mise à jour : accepter à
+nouveau.
+
+### Désinstaller
+
+Quitter l'app, puis supprimer :
+
+- `/Applications/Image Moz.app` ;
+- `~/.local/bin/moz` ;
+- `~/Library/Application Support/image-moz` (configuration et cache de
+  miniatures), pour ne rien garder.
