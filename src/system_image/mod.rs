@@ -1,5 +1,9 @@
 //! HEIC/HEIF and AVIF, decoded by the codecs of the OS.
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub use self::macos::{decode, dimensions};
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

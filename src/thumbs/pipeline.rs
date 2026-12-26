@@ -267,6 +267,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn wait_many(p: &ThumbPipeline, count: usize) -> Vec<ThumbResult> {
         let start = Instant::now();
         let mut results = Vec::new();
@@ -315,6 +316,7 @@ mod tests {
         assert_eq!(next(MAX_VIDEOS - 1), Some("a.mp4".into()), "order is kept below the limit");
     }
 
+    #[cfg(windows)]
     #[test]
     fn more_videos_than_the_limit_all_get_a_thumbnail() {
         let dir = tempfile::tempdir().unwrap();
@@ -456,6 +458,7 @@ mod tests {
         assert!(matches!(wait_one(&p).outcome, ThumbOutcome::NoPreview));
     }
 
+    #[cfg(windows)]
     #[test]
     fn video_and_audio_thumbs_keep_their_duration_through_the_cache() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media");

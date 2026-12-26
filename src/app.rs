@@ -1903,7 +1903,8 @@ mod tests {
     #[test]
     fn title_names_the_app_and_the_active_folder() {
         assert_eq!(window_title(None), "Image Moz");
-        assert_eq!(window_title(Some(Path::new(r"D:\Pics"))), "Pics — Image Moz");
-        assert_eq!(window_title(Some(Path::new(r"\\wsl.localhost\Ubuntu\home\me\img"))), "img — Image Moz");
+        let native = |path: &str| PathBuf::from(path.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(window_title(Some(&native(r"D:\Pics"))), "Pics — Image Moz");
+        assert_eq!(window_title(Some(&native(r"\\wsl.localhost\Ubuntu\home\me\img"))), "img — Image Moz");
     }
 }
