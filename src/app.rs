@@ -32,7 +32,7 @@ use crate::ui::status::{self, StatusInfo};
 use crate::ui::tabbar::{self, DragView};
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::toolbar;
-use crate::viewer::{Viewer, ViewerFile};
+use crate::viewer::Viewer;
 use crate::windows::{Change, Placement, ROOT, Step, WindowId, WindowPlan, Windows, session_plan};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -1049,12 +1049,7 @@ impl ImageMozApp {
     fn open_viewer(&mut self, ctx: &Context) {
         let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() else { return };
         let Some(index) = tab.preview.as_ref().map(|p| p.index).or_else(|| tab.focus_id()) else { return };
-        let files: Vec<ViewerFile> = tab
-            .gallery
-            .order()
-            .iter()
-            .map(|path| (absolute(path), tab.library.get(path).map_or_else(String::new, |e| e.rel_dir.clone())))
-            .collect();
+        let Some((files, index)) = tab.viewer_files(index) else { return };
         // Dropped before the viewer opens, so that the file is never played twice.
         let previous = tab.preview.take();
         let Some(viewer) = Viewer::open(ctx, files, index) else {
@@ -1212,7 +1207,7 @@ impl ImageMozApp {
         if files.is_empty() {
             return;
         }
-        let focus = tab.and_then(|tab| tab.focus_id().map(|i| tab.gallery.order()[i].clone()));
+        let focus = tab.and_then(|tab| tab.listed(tab.focus_id()?).cloned());
         let preview = viewer.map(|v| &v.preview).or_else(|| tab?.preview.as_ref());
         match copy_bitmap(preview, focus) {
             CopyBitmap::Ready(bitmap) => self.finish_copy(ctx, self.cur, files, Some(bitmap)),
@@ -1469,7 +1464,7 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
     }
     if let Some(id) = out.double_clicked {
         tab.selection.click(id);
-        if let Some(path) = tab.gallery.order().get(id) {
+        if let Some(path) = tab.listed(id) {
             platform::open_default(&absolute(path));
         }
     }
@@ -1479,7 +1474,7 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
         tab.selection.click(id);
     }
     if let Some(id) = out.reveal
-        && let Some(path) = tab.gallery.order().get(id)
+        && let Some(path) = tab.listed(id)
     {
         platform::reveal_in_file_manager(&absolute(path));
     }

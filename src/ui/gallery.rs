@@ -768,7 +768,11 @@ impl Gallery {
 
     /// Chip counts over the whole library, recomputed with the layout or when the day rolls over.
     pub fn quick_counts(&mut self, library: &Library, since: SystemTime) -> &QuickCounts {
-        let version = self.sig.map_or(self.lib_version, |s| s.lib);
+        // An emptied library is not laid out any more, so its counts cannot wait for a layout.
+        let version = match self.sig {
+            Some(sig) if !library.is_empty() => sig.lib,
+            _ => self.lib_version,
+        };
         let stale = self.quick_counts.as_ref().is_none_or(|(v, s, _)| *v != version || *s != since);
         if stale {
             self.quick_counts = Some((version, since, library.quick_counts(since)));
@@ -1111,14 +1115,16 @@ impl Gallery {
             if !rel.intersects(near) {
                 continue;
             }
-            near_tiles += 1;
             let id = tile.id;
             let path = &self.order[id];
-            let key = self.items[id].key;
-            let entry = view.library.get(path);
+            // Gone since a layout that is held back: no ghost to click, and nothing to decode.
+            let Some(entry) = view.library.get(path) else { continue };
+            near_tiles += 1;
+            // The entry's key, not the layout's: a rewritten file has a new one.
+            let key = entry.thumb_key;
             let in_view = rel.intersects(viewport);
             let loaded = view.thumbs.textures.contains(key);
-            if !loaded && !entry.is_some_and(|e| e.error || e.no_preview) {
+            if !loaded && !(entry.error || entry.no_preview) {
                 let job = ThumbJob { path: path.clone(), key };
                 if in_view {
                     near_jobs.push(job);
@@ -1139,20 +1145,20 @@ impl Gallery {
 
             let response = ui.interact(rect, Id::new(("tile", id)), Sense::click_and_drag());
             let texture = view.thumbs.textures.get(key).map(|t| (t.id(), t.size_vec2()));
-            let placeholder = match entry {
-                Some(e) if e.error => Placeholder::Unreadable,
-                Some(e) if e.no_preview => Placeholder::NoPreview,
-                _ => Placeholder::Loading,
+            let placeholder = if entry.error {
+                Placeholder::Unreadable
+            } else if entry.no_preview {
+                Placeholder::NoPreview
+            } else {
+                Placeholder::Loading
             };
-            let arrival = entry
-                .and_then(|e| e.arrived_at)
-                .and_then(|at| arrival_alpha(now.saturating_duration_since(at)));
+            let arrival = entry.arrived_at.and_then(|at| arrival_alpha(now.saturating_duration_since(at)));
             arriving |= arrival.is_some();
             let look = TileLook {
                 texture,
                 fade: ui.ctx().animate_bool_with_time(Id::new(("tile_fade", key)), texture.is_some(), FADE_SECS),
                 placeholder,
-                badge: status::badge_text(path, entry.and_then(|e| e.duration)),
+                badge: status::badge_text(path, entry.duration),
                 hovered: response.hovered(),
                 selected: view.selection.contains(id),
                 focused: view.selection.focus() == Some(id),
@@ -1181,12 +1187,10 @@ impl Gallery {
                     ui.close();
                 }
             });
-            if let Some(entry) = entry {
-                Tooltip::for_enabled(&response)
-                    .at_pointer()
-                    .gap(12.0)
-                    .show(|ui| tooltip_ui(ui, entry, texture, recursive, p));
-            }
+            Tooltip::for_enabled(&response)
+                .at_pointer()
+                .gap(12.0)
+                .show(|ui| tooltip_ui(ui, entry, texture, recursive, p));
         }
 
         // Headers go last so they sit on top of the tiles, in drawing and in hit order.
@@ -1564,6 +1568,41 @@ mod tests {
         gallery.set_filter(Filter::named("png"));
         show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
         assert_eq!((gallery.order().len(), gallery.is_stale()), (2, false));
+    }
+
+    #[test]
+    fn a_held_back_layout_asks_nothing_for_a_deleted_file_and_the_new_key_for_a_rewritten_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        write_image(&a);
+        write_image(&b);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+
+        gallery.layout_cost = Duration::from_secs(60);
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&b, b"rewritten, longer than before").unwrap();
+        for change in [FsChange::Remove(a), FsChange::Upsert(b.clone())] {
+            gallery.apply_change(&mut thumbs, &mut library, &change, Instant::now());
+        }
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert!(gallery.is_stale() && gallery.order().len() == 2);
+        assert_eq!(gallery.last_wanted, Some(vec![library.get(&b).unwrap().thumb_key]));
+    }
+
+    #[test]
+    fn the_quick_counts_follow_an_emptied_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.png");
+        write_image(&a);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 1);
+        gallery.apply_change(&mut thumbs, &mut library, &FsChange::Remove(a), Instant::now());
+        assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 0);
     }
 
     #[test]

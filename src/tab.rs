@@ -20,6 +20,7 @@ use crate::preview::{self, PreviewState};
 use crate::scratchpads::Scanner;
 use crate::selection::Selection;
 use crate::ui::gallery::{Gallery, Thumbs};
+use crate::viewer::ViewerFile;
 use crate::watcher::FolderWatcher;
 
 type ScanResult = io::Result<Vec<Entry>>;
@@ -484,6 +485,25 @@ impl Tab {
         }
     }
 
+    /// The file of tile `id`; `None` once it is gone, which a held back layout does not show yet.
+    pub fn listed(&self, id: usize) -> Option<&PathBuf> {
+        self.gallery.order().get(id).filter(|p| self.library.get(p).is_some())
+    }
+
+    /// What a viewer window steps through, frozen, and the place of tile `id` in it.
+    pub fn viewer_files(&self, id: usize) -> Option<(Vec<ViewerFile>, usize)> {
+        let wanted = self.listed(id)?;
+        let files: Vec<ViewerFile> = self
+            .gallery
+            .order()
+            .iter()
+            .filter_map(|path| Some((absolute(path), self.library.get(path)?.rel_dir.clone())))
+            .collect();
+        let at = absolute(wanted);
+        let index = files.iter().position(|(path, _)| path.as_os_str() == at.as_os_str())?;
+        Some((files, index))
+    }
+
     /// Tile id of `path` in the current gallery order.
     fn position_of(&self, path: &Path) -> Option<usize> {
         let listed = &self.library.get(path)?.path;
@@ -545,7 +565,7 @@ impl Tab {
 
     /// Opens the preview on tile `id`, or retargets an open one.
     pub fn show_preview(&mut self, ctx: &Context, id: usize) {
-        let Some(path) = self.gallery.order().get(id).cloned() else { return };
+        let Some(path) = self.listed(id).cloned() else { return };
         let hint = self
             .library
             .get(&path)
@@ -623,13 +643,12 @@ impl Tab {
         if let Some(preview) = &self.preview {
             return vec![absolute(&preview.path)];
         }
-        let order = self.gallery.order();
         let mut paths: Vec<PathBuf> =
-            self.selection.selected().filter_map(|i| order.get(i)).map(|p| absolute(p)).collect();
+            self.selection.selected().filter_map(|i| self.listed(i)).map(|p| absolute(p)).collect();
         if paths.is_empty()
-            && let Some(i) = self.focus_id()
+            && let Some(path) = self.focus_id().and_then(|i| self.listed(i))
         {
-            paths.push(absolute(&order[i]));
+            paths.push(absolute(path));
         }
         paths
     }
@@ -1136,6 +1155,30 @@ mod tests {
         assert!(!tab.is_scanning() && tab.library.get(&gone).is_none());
         assert_eq!((tab.library.len(), tab.unseen), (5, 0));
         assert!(tab.library.iter().all(|e| e.arrived_at.is_none()), "a first scan has no new files");
+    }
+
+    #[test]
+    fn a_deleted_file_still_laid_out_is_not_copied_previewed_or_handed_to_a_viewer() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Ok(listed(&d[0], "a", 3, 10)))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        let order = tab.gallery.order().to_vec();
+        tab.selection.click(0);
+        tab.selection.shift_click(2);
+
+        tab.apply_change(&mut thumbs, &FsChange::Remove(order[1].clone()));
+        assert_eq!(tab.gallery.order().len(), 3, "not laid out again yet");
+        assert_eq!(tab.selected_paths(), [order[0].clone(), order[2].clone()]);
+        assert_eq!(tab.listed(1), None);
+        tab.show_preview(&ctx, 1);
+        assert!(tab.preview.is_none());
+        let (files, index) = tab.viewer_files(2).unwrap();
+        assert_eq!((files.len(), index, &files[1].0), (2, 1, &order[2]));
+        assert!(tab.viewer_files(1).is_none());
     }
 
     #[test]
