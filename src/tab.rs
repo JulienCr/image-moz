@@ -467,7 +467,9 @@ impl Tab {
                 FsChange::Rescan => {
                     self.rescan_wanted = true;
                     // The opened folder itself came or went: that cannot wait out a rest.
-                    self.rescan_asked |= self.root.is_dir() == (self.folder_issue == Some(FolderIssue::Missing));
+                    if !self.rescan_asked {
+                        self.rescan_asked = self.root.is_dir() == (self.folder_issue == Some(FolderIssue::Missing));
+                    }
                 }
                 change if self.scan.is_some() => self.deferred.push(change),
                 change => self.apply_change(thumbs, &change),
@@ -1272,16 +1274,93 @@ mod tests {
     }
 
     #[test]
-    fn a_vanished_folder_is_noticed_without_resting() {
+    fn a_folder_that_came_or_went_is_read_without_resting() {
         let (root, d) = dirs(1);
         let ctx = Context::default();
         let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
         let mut thumbs = Thumbs::with_cache(&ctx, cache);
         let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
-        std::fs::remove_dir(&d[0]).unwrap();
-        tab.change_tx.send(FsChange::Rescan).unwrap();
+        let gone = root.path().join("gone");
+        let cases = [
+            (d[0].clone(), None, false),
+            (gone.clone(), None, true),
+            (gone.clone(), Some(FolderIssue::Missing), false),
+            (d[0].clone(), Some(FolderIssue::Missing), true),
+            (d[0].clone(), Some(FolderIssue::Unreadable), false),
+            (gone.clone(), Some(FolderIssue::Unreadable), true),
+        ];
+        for (folder, issue, at_once) in cases {
+            (tab.root, tab.folder_issue, tab.scan) = (folder.clone(), issue, None);
+            tab.rescan_not_before = Instant::now() + Duration::from_secs(60);
+            (tab.rescan_wanted, tab.rescan_asked) = (false, false);
+            tab.change_tx.send(FsChange::Rescan).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            assert_eq!(tab.is_scanning(), at_once, "{folder:?} {issue:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_reading_over_the_listing_keeps_it() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), recursive(), &["chrome-*".to_owned()]);
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Ok(listed(&d[0], "a", 3, 10)))).unwrap();
         tab.pump(&ctx, &mut thumbs);
-        assert!(tab.is_scanning());
+
+        tab.set_ignored(&ctx, &mut thumbs, &[]);
+        assert!(tab.is_scanning(), "what was ignored is read");
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Err(io::Error::other("passing")))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert_eq!((tab.library.len(), tab.folder_issue), (3, None));
+    }
+
+    fn recursive() -> FolderSettings {
+        FolderSettings { recursive: true, ..FolderSettings::default() }
+    }
+
+    /// `count` files of the folder `rel_dir` of `root`, which need not exist.
+    fn listed_in(root: &Path, rel_dir: &str, count: usize) -> Vec<Entry> {
+        let mut entries = listed(&root.join(rel_dir), "f", count, 10);
+        entries.iter_mut().for_each(|e| e.rel_dir = rel_dir.to_owned());
+        entries
+    }
+
+    #[test]
+    fn a_pattern_added_during_a_first_scan_drops_what_came_and_restarts_it() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), recursive(), &[]);
+        let (tx, stop) = hand_scan(&mut tab);
+        tx.send(Scanned::Found(listed_in(&d[0], "chrome-1", 2))).unwrap();
+        tx.send(Scanned::Found(listed_in(&d[0], "keep", 3))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert_eq!(tab.library.len(), 5);
+
+        tab.set_ignored(&ctx, &mut thumbs, &["chrome-*".to_owned()]);
+        assert_eq!(tab.library.len(), 3);
+        assert!(stop.load(Ordering::Relaxed), "the walk with the old list stops");
+        assert!(tab.is_scanning() && tab.scan_is_initial && !tab.rescan_wanted);
+    }
+
+    #[test]
+    fn a_pattern_removed_during_a_rescan_reads_again_and_owes_the_rescan() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), recursive(), &["chrome-*".to_owned()]);
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Ok(listed_in(&d[0], "keep", 3)))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        tab.refresh(&mut thumbs);
+        tab.pump(&ctx, &mut thumbs);
+        assert!(tab.is_scanning() && !tab.scan_is_initial);
+        let (_tx, stop) = hand_scan(&mut tab);
+
+        tab.set_ignored(&ctx, &mut thumbs, &[]);
+        assert!(stop.load(Ordering::Relaxed));
+        assert!(tab.is_scanning() && tab.scan_is_initial && tab.rescan_wanted);
+        assert_eq!(tab.library.len(), 3, "what is listed stays meanwhile");
     }
 
     #[test]
