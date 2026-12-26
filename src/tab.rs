@@ -73,11 +73,18 @@ pub fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// Whether this frame's input shows the user acting on their own.
+/// Whether this frame's input shows the user acting on their own. What the app consumes
+/// before the gallery is drawn, such as the arrows, has to say so where it is handled.
 fn stepped_in(ctx: &Context) -> bool {
     ctx.input(|i| {
-        let acts = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Key { pressed: true, .. });
-        i.pointer.any_pressed() || i.events.iter().any(acts)
+        i.pointer.any_pressed()
+            || i.events.iter().any(|e| match e {
+                // Fingers merely laid on a trackpad send a wheel event that moves nothing.
+                egui::Event::MouseWheel { delta, .. } => *delta != egui::Vec2::ZERO,
+                // The copy shortcut arrives without a key event.
+                egui::Event::Key { pressed: true, .. } | egui::Event::Copy => true,
+                _ => false,
+            })
     })
 }
 
@@ -505,7 +512,8 @@ impl Tab {
     }
 
     /// What a viewer window steps through, frozen, and the place of tile `id` in it.
-    pub fn viewer_files(&self, id: usize) -> Option<(Vec<ViewerFile>, usize)> {
+    pub fn viewer_files(&mut self, id: usize) -> Option<(Vec<ViewerFile>, usize)> {
+        self.drop_reveal();
         let wanted = self.listed(id)?;
         let files: Vec<ViewerFile> = self
             .gallery
@@ -516,6 +524,11 @@ impl Tab {
         let at = absolute(wanted);
         let index = files.iter().position(|(path, _)| path.as_os_str() == at.as_os_str())?;
         Some((files, index))
+    }
+
+    /// The user acted: stop waiting for the asked file, or bringing it back into view.
+    fn drop_reveal(&mut self) {
+        (self.pending_select, self.revealing) = (None, None);
     }
 
     /// Tile id of `path` in the current gallery order.
@@ -567,9 +580,10 @@ impl Tab {
     }
 
     pub fn move_focus(&mut self, dir: Dir, extend: bool) {
+        self.drop_reveal();
         let mut target = match self.focus_id() {
             Some(from) => layout::neighbor(self.gallery.layout(), from, dir),
-            None => Some(0),
+            None => (0..self.gallery.order().len()).find(|&i| self.listed(i).is_some()),
         };
         // Past the places left empty by files deleted since the last layout.
         while let Some(empty) = target.filter(|&i| self.listed(i).is_none()) {
@@ -584,8 +598,8 @@ impl Tab {
     /// Opens the preview on tile `id`, or retargets an open one.
     pub fn show_preview(&mut self, ctx: &Context, id: usize) {
         let Some(path) = self.listed(id).cloned() else { return };
-        // Space, then whatever is done in the preview: the user has moved on.
-        (self.pending_select, self.revealing) = (None, None);
+        // Space, then whatever is done in the preview.
+        self.drop_reveal();
         let hint = self
             .library
             .get(&path)
@@ -1133,32 +1147,75 @@ mod tests {
     }
 
     fn wheel() -> egui::Event {
+        wheel_by(50.0)
+    }
+
+    fn wheel_by(y: f32) -> egui::Event {
         egui::Event::MouseWheel {
             unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, 50.0),
+            delta: egui::vec2(0.0, y),
             phase: egui::TouchPhase::Move,
             modifiers: Default::default(),
         }
     }
 
     #[test]
-    fn scrolling_before_the_wanted_file_is_listed_gives_up_on_it() {
+    fn acting_before_the_wanted_file_is_listed_gives_up_on_it() {
+        // Each action as a frame brings it: the app consumes arrows and Cmd+Space before drawing.
+        type Act = fn(&mut Tab) -> Vec<egui::Event>;
+        let acts: [(&str, Act, bool); 5] = [
+            ("wheel", |_| vec![wheel()], true),
+            ("copy", |_| vec![egui::Event::Copy], true),
+            ("arrow", |tab| {
+                tab.move_focus(Dir::Down, false);
+                Vec::new()
+            }, true),
+            ("viewer", |tab| {
+                tab.viewer_files(0);
+                Vec::new()
+            }, true),
+            ("fingers laid down", |_| vec![wheel_by(0.0)], false),
+        ];
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        for (name, act, gives_up) in acts {
+            let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+            let (tx, _) = hand_scan(&mut tab);
+            let wanted = listed(&d[0], "wanted", 1, 10);
+            tab.select_when_listed(wanted[0].path.clone());
+            tx.send(Scanned::Found(listed(&d[0], "newer", 300, 20))).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+
+            let events = act(&mut tab);
+            draw(&ctx, &mut thumbs, &mut tab, events);
+            let before = tab.selection.focus();
+            tx.send(Scanned::Found(wanted)).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            assert!(tab.pending_select.is_none(), "{name}");
+            if gives_up {
+                assert_eq!(tab.selection.focus(), before, "{name}");
+                assert!(!tab.gallery.is_on_screen(300), "{name}: the view did not move to it");
+            } else {
+                assert_eq!(tab.selection.focus(), Some(300), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_arrow_without_a_focus_starts_from_the_first_file_left() {
         let (root, d) = dirs(1);
         let (ctx, mut thumbs) = headless(root.path());
         let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
         let (tx, _) = hand_scan(&mut tab);
-        let wanted = listed(&d[0], "wanted", 1, 10);
-        tab.select_when_listed(wanted[0].path.clone());
-        tx.send(Scanned::Found(listed(&d[0], "newer", 300, 20))).unwrap();
+        tx.send(Scanned::Done(Ok(listed(&d[0], "a", 3, 10)))).unwrap();
         tab.pump(&ctx, &mut thumbs);
         draw(&ctx, &mut thumbs, &mut tab, Vec::new());
-
-        draw(&ctx, &mut thumbs, &mut tab, vec![wheel()]);
-        tx.send(Scanned::Found(wanted)).unwrap();
-        tab.pump(&ctx, &mut thumbs);
-        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
-        assert_eq!((tab.selection.focus(), tab.pending_select.is_some()), (None, false));
-        assert!(!tab.gallery.is_on_screen(300), "the view did not move to it");
+        let first = tab.gallery.order()[0].clone();
+        tab.apply_change(&mut thumbs, &FsChange::Remove(first));
+        tab.move_focus(Dir::Left, false);
+        assert_eq!(tab.selection.focus(), Some(1));
     }
 
     #[test]
