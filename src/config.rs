@@ -1,3 +1,4 @@
+use crate::ignored;
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::SortOrder;
 use crate::paths::fold;
@@ -78,6 +79,8 @@ pub struct Config {
     /// Folder tabs opened from a scratchpad: folder key to the session name they are titled with.
     pub scratchpad_tabs: BTreeMap<String, String>,
     pub folders: BTreeMap<String, FolderState>,
+    /// Folder name patterns the recursive mode never walks, in every folder; see `ignored`.
+    pub ignored_folders: Vec<String>,
     /// Pre-session fields: read once by `migrate_legacy`, never written back.
     #[serde(skip_serializing)]
     last_folder: Option<PathBuf>,
@@ -101,6 +104,7 @@ impl Default for Config {
             scratchpads: ScratchpadSettings::default(),
             scratchpad_tabs: BTreeMap::new(),
             folders: BTreeMap::new(),
+            ignored_folders: Vec::new(),
             last_folder: None,
             recursive: None,
             sort: None,
@@ -199,6 +203,16 @@ impl Config {
         state.recursive = recursive.unwrap_or(state.recursive);
         state.sort = sort.unwrap_or(state.sort);
         self.session.windows.push(WindowSession { tabs: vec![folder], active: 0, bounds: None });
+    }
+
+    /// Adds a typed pattern to the ignore list; false when it is empty or already there.
+    pub fn add_ignored(&mut self, text: &str) -> bool {
+        let Some(pattern) = ignored::normalize(text) else { return false };
+        if self.ignored_folders.iter().any(|p| ignored::same(p, &pattern)) {
+            return false;
+        }
+        self.ignored_folders.push(pattern);
+        true
     }
 
     pub fn playback_volume(&self) -> Volume {
@@ -436,6 +450,21 @@ mod tests {
             Some("sub/render.png")
         );
         assert_eq!(rel_key(&native(r"D:\Dev\X"), &native(r"D:\Other\a.png")), None);
+    }
+
+    #[test]
+    fn ignored_folders_survive_a_save_and_refuse_blanks_and_twins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"target_size":200}"#).unwrap();
+        let mut cfg = Config::load(&path);
+        assert!(cfg.ignored_folders.is_empty(), "an older config still loads");
+        assert!(cfg.add_ignored(" realp/chrome-*/ "));
+        assert!(!cfg.add_ignored("Realp/Chrome-*"));
+        assert!(!cfg.add_ignored("  "));
+        assert!(cfg.add_ignored("cache"));
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).ignored_folders, ["realp/chrome-*", "cache"]);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crossbeam_channel::{RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 
 use crate::formats::{is_supported, type_label};
+use crate::ignored::Ignored;
 use crate::paths::{fold, listed_metadata};
 use crate::thumbs::{ThumbKey, key_for_folded};
 
@@ -190,6 +191,7 @@ struct Queue {
 
 struct Walk<'a> {
     recursive: bool,
+    ignored: &'a Ignored,
     stop: &'a AtomicBool,
     queue: Mutex<Queue>,
     more: Condvar,
@@ -214,7 +216,7 @@ impl Walk<'_> {
                 let path = item.path();
                 let ft = item.file_type()?;
                 if ft.is_dir() {
-                    if self.recursive {
+                    if self.recursive && !self.ignored.matches(&path) {
                         let name = item.file_name();
                         let name = name.to_string_lossy();
                         let below = if rel.is_empty() { name.into_owned() } else { format!("{rel}/{name}") };
@@ -274,20 +276,22 @@ impl Walk<'_> {
     }
 }
 
-/// Walks `root` on several threads; an unreadable `root` is the only error.
+/// Walks `root` on several threads, never entering an `ignored` folder; an unreadable `root` is
+/// the only error.
 ///
 /// With `first_after`, what is found goes to `batch` as the walk goes, the first time after that
 /// delay, and only the rest is returned. Setting `stop` ends the walk early.
 pub fn scan_in_batches(
     root: &Path,
     recursive: bool,
+    ignored: &Ignored,
     stop: &AtomicBool,
     first_after: Option<Duration>,
     mut batch: impl FnMut(Vec<Entry>),
 ) -> io::Result<Vec<Entry>> {
     let walkers = if recursive { std::thread::available_parallelism().map_or(2, |n| n.get()).min(WALKERS) } else { 1 };
     let queue = Queue { dirs: vec![(root.to_path_buf(), String::new())], busy: 0 };
-    let walk = Walk { recursive, stop, queue: Mutex::new(queue), more: Condvar::new() };
+    let walk = Walk { recursive, ignored, stop, queue: Mutex::new(queue), more: Condvar::new() };
     let (tx, rx) = crossbeam_channel::unbounded();
     std::thread::scope(|scope| {
         for _ in 0..walkers {
@@ -320,7 +324,7 @@ pub fn scan_in_batches(
 }
 
 pub fn scan(root: &Path, recursive: bool) -> io::Result<Vec<Entry>> {
-    scan_in_batches(root, recursive, &AtomicBool::new(false), None, |_| {})
+    scan_in_batches(root, recursive, &Ignored::default(), &AtomicBool::new(false), None, |_| {})
 }
 
 pub struct Library {
@@ -361,8 +365,26 @@ impl Library {
         self.entries.reserve(entries.len());
         self.spellings.reserve(entries.len());
         for entry in entries {
-            self.insert(entry);
+            // A file listed as it is keeps its size, its error and its highlight.
+            if !self.entries.get(entry.path.as_os_str()).is_some_and(|old| old.thumb_key == entry.thumb_key) {
+                self.insert(entry);
+            }
         }
+    }
+
+    /// Takes out and returns the entries `gone` picks.
+    pub fn remove_where(&mut self, mut gone: impl FnMut(&Entry) -> bool) -> Vec<Entry> {
+        let keys: Vec<OsString> = self.entries.iter().filter(|(_, e)| gone(e)).map(|(k, _)| k.clone()).collect();
+        let removed: Vec<Entry> = keys.iter().filter_map(|k| self.entries.remove(k)).collect();
+        for entry in &removed {
+            self.spellings.remove(&entry.folded);
+        }
+        removed
+    }
+
+    /// The `rel_dir` a file at `path` would be listed under; `None` outside the folder.
+    pub fn rel_dir(&self, path: &Path) -> Option<String> {
+        rel_dir_of(&self.root, path)
     }
 
     /// Adds `entry`, replacing any other spelling of the same file.
@@ -596,7 +618,8 @@ mod tests {
         touch(&d.path().join("root.png"), 10);
         let mut names = Vec::new();
         let take = |found: Vec<Entry>| found.into_iter().map(|e| (e.rel_dir, e.name)).collect::<Vec<_>>();
-        let rest = scan_in_batches(d.path(), true, &AtomicBool::new(false), Some(Duration::ZERO), |b| names.extend(take(b)));
+        let (all, go) = (Ignored::default(), AtomicBool::new(false));
+        let rest = scan_in_batches(d.path(), true, &all, &go, Some(Duration::ZERO), |b| names.extend(take(b)));
         names.extend(take(rest.unwrap()));
         names.sort();
         let mut whole = take(scan(d.path(), true).unwrap());
@@ -610,8 +633,35 @@ mod tests {
     fn a_stopped_scan_reads_nothing_more() {
         let d = tempfile::tempdir().unwrap();
         touch(&d.path().join("sub/a.png"), 10);
-        let found = scan_in_batches(d.path(), true, &AtomicBool::new(true), None, |_| {}).unwrap();
+        let stop = AtomicBool::new(true);
+        let found = scan_in_batches(d.path(), true, &Ignored::default(), &stop, None, |_| {}).unwrap();
         assert!(found.is_empty());
+    }
+
+    #[test]
+    fn an_ignored_folder_is_not_walked_but_the_opened_one_is() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("chrome-opened");
+        for file in ["a.png", "chrome-1/b.png", "chrome-1/deep/c.png", "keep/chrome-2/d.png", "keep/e.png"] {
+            touch(&root.join(file), 10);
+        }
+        let rules = Ignored::new(&["Chrome-*".to_owned()]);
+        let found = scan_in_batches(&root, true, &rules, &AtomicBool::new(false), None, |_| {}).unwrap();
+        let mut names: Vec<_> = found.iter().map(|e| e.name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["a.png", "e.png"]);
+    }
+
+    #[test]
+    fn a_path_pattern_counts_the_opened_folder_as_a_parent() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("realp");
+        for file in ["chrome-a/a.png", "x/chrome-a/b.png"] {
+            touch(&root.join(file), 10);
+        }
+        let rules = Ignored::new(&["realp/chrome-*".to_owned()]);
+        let found = scan_in_batches(&root, true, &rules, &AtomicBool::new(false), None, |_| {}).unwrap();
+        assert_eq!(found.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b.png"]);
     }
 
     #[test]

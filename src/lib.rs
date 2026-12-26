@@ -4,6 +4,7 @@ pub mod cgbi;
 pub mod config;
 pub mod formats;
 pub mod geometry;
+pub mod ignored;
 pub mod instance;
 pub mod layout;
 pub mod library;

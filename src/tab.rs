@@ -13,6 +13,7 @@ use eframe::egui::{self, Context};
 
 use crate::config::{self, Config, FolderSettings, WindowSession};
 use crate::geometry;
+use crate::ignored::Ignored;
 use crate::layout::{self, Dir};
 use crate::library::{self, Entry, FsChange, Library, SortOrder};
 use crate::preview::{self, PreviewState};
@@ -160,6 +161,8 @@ pub struct Tab {
     change_tx: Sender<FsChange>,
     changes: Receiver<FsChange>,
     scan: Option<Scan>,
+    /// Folders a recursive scan does not enter and whose changes are dropped.
+    ignored: Arc<Ignored>,
     scan_is_initial: bool,
     rescan_wanted: bool,
     /// The user asked for the wanted rescan, so it does not wait.
@@ -171,8 +174,9 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn open(ctx: &Context, root: PathBuf, settings: FolderSettings) -> Self {
+    pub fn open(ctx: &Context, root: PathBuf, settings: FolderSettings, ignored: &[String]) -> Self {
         let mut tab = Self::blank(root, settings);
+        tab.ignored = Arc::new(Ignored::new(ignored));
         tab.arm_watcher(ctx);
         tab.start_scan(ctx);
         tab
@@ -211,6 +215,7 @@ impl Tab {
             change_tx,
             changes,
             scan: None,
+            ignored: Arc::default(),
             scan_is_initial: true,
             rescan_wanted: false,
             rescan_asked: false,
@@ -307,11 +312,11 @@ impl Tab {
         let (tx, results) = crossbeam_channel::unbounded();
         let (folder, recursive, wake) = (self.root.clone(), self.recursive, wake(ctx));
         let stop = Arc::new(AtomicBool::new(false));
-        let stopped = stop.clone();
+        let (stopped, ignored) = (stop.clone(), self.ignored.clone());
         // A rescan swaps the whole library at once; only a first scan has something to add to.
         let first_after = self.scan_is_initial.then_some(FIRST_BATCH_AFTER);
         std::thread::spawn(move || {
-            let rest = library::scan_in_batches(&folder, recursive, &stopped, first_after, |found| {
+            let rest = library::scan_in_batches(&folder, recursive, &ignored, &stopped, first_after, |found| {
                 let _ = tx.send(Scanned::Found(found));
                 wake();
             });
@@ -319,6 +324,31 @@ impl Tab {
             wake();
         });
         self.scan = Some(Scan { results, stop, started: Instant::now() });
+    }
+
+    /// Takes up a new ignore list: what it covers goes at once, what it no longer covers is read.
+    pub fn set_ignored(&mut self, ctx: &Context, thumbs: &mut Thumbs, patterns: &[String]) {
+        if self.ignored.source() == patterns {
+            return;
+        }
+        let before = std::mem::replace(&mut self.ignored, Arc::new(Ignored::new(patterns)));
+        if !self.recursive || self.scratchpads.is_some() {
+            return;
+        }
+        let (rules, root) = (self.ignored.clone(), self.root.clone());
+        let mut verdicts: HashMap<String, bool> = HashMap::new();
+        self.gallery.remove_where(thumbs, &mut self.library, |e| {
+            *verdicts.entry(e.rel_dir.clone()).or_insert_with(|| rules.covers(&root, &e.rel_dir))
+        });
+        if !rules.has_all(&before) {
+            // What comes back is not new, so it is read as a first scan reads; that drops nothing,
+            // hence the rescan still owed when one was running.
+            self.rescan_wanted |= self.scan.is_some() && !self.scan_is_initial;
+            self.scan_is_initial = true;
+            self.start_scan(ctx);
+        } else if self.scan.is_some() {
+            self.start_scan(ctx);
+        }
     }
 
     fn note_arrivals(&mut self, count: usize) {
@@ -385,6 +415,11 @@ impl Tab {
     }
 
     fn apply_change(&mut self, thumbs: &mut Thumbs, change: &FsChange) {
+        if let FsChange::Upsert(path) | FsChange::Remove(path) = change
+            && self.library.rel_dir(path).is_some_and(|rel| self.ignored.covers(&self.root, &rel))
+        {
+            return;
+        }
         log::debug!("fs change: {change:?}");
         let before = self.library.len();
         self.gallery.apply_change(thumbs, &mut self.library, change, Instant::now());
@@ -643,7 +678,7 @@ impl WindowState {
             Some(i) => i,
             None => {
                 let settings = config.folder_settings(&folder);
-                self.tabs.push(Tab::open(ctx, folder, settings));
+                self.tabs.push(Tab::open(ctx, folder, settings, &config.ignored_folders));
                 self.tabs.len() - 1
             }
         };
@@ -858,7 +893,12 @@ mod tests {
     }
 
     fn scanned_tab(ctx: &Context, thumbs: &mut Thumbs, folder: &Path) -> Tab {
-        let mut tab = Tab::open(ctx, folder.to_path_buf(), FolderSettings::default());
+        let mut tab = Tab::open(ctx, folder.to_path_buf(), FolderSettings::default(), &[]);
+        settle(ctx, thumbs, &mut tab);
+        tab
+    }
+
+    fn settle(ctx: &Context, thumbs: &mut Thumbs, tab: &mut Tab) {
         for _ in 0..200 {
             tab.pump(ctx, thumbs);
             if !tab.is_scanning() {
@@ -867,7 +907,42 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(!tab.is_scanning());
-        tab
+    }
+
+    #[test]
+    fn the_ignore_list_applies_to_an_open_tab_and_to_the_watcher() {
+        let (root, d) = dirs(1);
+        let ctx = Context::default();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        for file in ["a.png", "chrome-1/b.png", "keep/c.png"] {
+            std::fs::create_dir_all(d[0].join(file).parent().unwrap()).unwrap();
+            std::fs::write(d[0].join(file), b"x").unwrap();
+        }
+        let settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut tab = Tab::open(&ctx, d[0].clone(), settings, &[]);
+        tab.visible = false;
+        settle(&ctx, &mut thumbs, &mut tab);
+        assert_eq!(tab.library.len(), 3);
+
+        let patterns = ["chrome-*".to_owned()];
+        tab.set_ignored(&ctx, &mut thumbs, &patterns);
+        assert_eq!(tab.library.len(), 2);
+        assert!(!tab.is_scanning(), "nothing new to read");
+
+        let late = d[0].join("chrome-1/late.png");
+        std::fs::write(&late, b"x").unwrap();
+        tab.apply_change(&mut thumbs, &FsChange::Upsert(late.clone()));
+        assert!(tab.library.get(&late).is_none());
+        tab.change_tx.send(FsChange::Upsert(late.clone())).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert!(tab.library.get(&late).is_none() && !tab.rescan_wanted);
+
+        tab.set_ignored(&ctx, &mut thumbs, &[]);
+        settle(&ctx, &mut thumbs, &mut tab);
+        assert_eq!(tab.library.len(), 4);
+        assert_eq!(tab.unseen, 0, "what comes back is not new");
+        assert!(tab.library.get(&late).unwrap().arrived_at.is_none());
     }
 
     #[test]

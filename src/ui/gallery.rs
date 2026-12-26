@@ -16,6 +16,7 @@ use eframe::egui::{
 use super::theme::{self, Palette, icons};
 use super::status;
 use crate::formats;
+use crate::ignored;
 use crate::config::Config;
 use crate::layout::{self, BentoRule, Layout, LayoutItem, LayoutKind, LayoutSection};
 use crate::library::{Entry, Filter, FsChange, Library, QuickCounts, Section, SortOrder};
@@ -155,6 +156,8 @@ pub struct Output {
     pub reveal: Option<usize>,
     /// A collapse toggle changed `config.folders`.
     pub config_changed: bool,
+    /// A pattern picked from a section header's menu.
+    pub ignore: Option<String>,
 }
 
 static NEXT_GALLERY_ID: AtomicU64 = AtomicU64::new(1);
@@ -827,6 +830,19 @@ impl Gallery {
         self.library_changed();
     }
 
+    /// Drops the files `gone` picks, at the user's request: laid out at once.
+    pub fn remove_where(&mut self, thumbs: &mut Thumbs, library: &mut Library, gone: impl FnMut(&Entry) -> bool) {
+        let removed = library.remove_where(gone);
+        if removed.is_empty() {
+            return;
+        }
+        for entry in &removed {
+            self.forget_entry(thumbs, entry);
+        }
+        self.sig = None;
+        self.library_changed();
+    }
+
     /// Swaps in a rescan result; entries it no longer contains (or contains changed) are forgotten.
     pub fn replace_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
         // Most rescans find what is listed already: nothing to lay out again.
@@ -1182,11 +1198,23 @@ impl Gallery {
                 continue;
             }
             let rect = rel.translate(origin);
-            let id = Id::new(("section_header", self.id, header.section));
+            // By folder, not position: an open menu stays on its folder while a scan adds sections.
+            let id = Id::new(("section_header", self.id, &meta.label));
             let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             draw_header(ui, rect, response.hovered(), meta, self.arrivals.count(&meta.key), p);
             if response.clicked() {
                 *toggled = Some(meta.key.clone());
+            }
+            // The opened folder, keyed ".", is never ignored.
+            if meta.key != "." {
+                response.context_menu(|ui| {
+                    for pattern in ignored::proposals(&meta.label) {
+                        if ui.button(format!("Ignorer « {pattern} »")).clicked() {
+                            out.ignore = Some(pattern);
+                            ui.close();
+                        }
+                    }
+                });
             }
         }
         if headers.is_empty() {
