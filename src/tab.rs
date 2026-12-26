@@ -422,7 +422,7 @@ impl Tab {
                 ctx.request_repaint();
             }
             // Listed but not laid out: its section is collapsed.
-            None if self.library.get(path).is_some() => self.pending_select = None,
+            None if !self.gallery.is_stale() && self.library.get(path).is_some() => self.pending_select = None,
             None => {}
         }
     }

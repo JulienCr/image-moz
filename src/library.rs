@@ -346,6 +346,16 @@ impl Library {
         }
     }
 
+    /// Whether `entries` are the listed files, none of them changed.
+    pub fn lists_exactly(&self, entries: &[Entry]) -> bool {
+        entries.len() == self.entries.len()
+            && entries.iter().all(|new| {
+                self.entries
+                    .get(new.path.as_os_str())
+                    .is_some_and(|old| old.thumb_key == new.thumb_key && old.created == new.created)
+            })
+    }
+
     /// Adds what a scan found on top of what is listed.
     pub fn extend(&mut self, entries: Vec<Entry>) {
         self.entries.reserve(entries.len());

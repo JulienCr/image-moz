@@ -30,6 +30,12 @@ const TEXTURE_SLACK: usize = 64;
 const UPLOADS_PER_FRAME: usize = 16;
 const HIGHLIGHT: Duration = Duration::from_millis(1500);
 const DIMS_RELAYOUT_EVERY: Duration = Duration::from_millis(150);
+/// A relayout dearer than this is spaced out: data keeps arriving faster than it can be laid out.
+const CHEAP_RELAYOUT: Duration = Duration::from_millis(8);
+/// Time left between two such relayouts, as a multiple of what one costs.
+const RELAYOUT_SPACING: u32 = 8;
+/// Time per frame spent applying finished thumbnail jobs.
+const POLL_BUDGET: Duration = Duration::from_millis(4);
 const TILE_RADIUS: u8 = 3;
 /// Loading placeholder to image cross-fade.
 const FADE_SECS: f32 = 0.12;
@@ -205,6 +211,8 @@ pub struct Gallery {
     sections: Vec<Section>,
     sig: Option<LayoutSig>,
     last_layout: Instant,
+    /// How long the last relayout took.
+    layout_cost: Duration,
     layout: Layout,
     order: Vec<PathBuf>,
     items: Vec<TileItem>,
@@ -598,9 +606,10 @@ impl Thumbs {
     pub fn poll(&mut self, ctx: &Context, tabs: &mut [(&mut Library, &mut Gallery)]) {
         self.backlog.extend(self.pipeline.try_iter());
         let mut uploads = 0;
+        let started = Instant::now();
         while let Some(front) = self.backlog.front() {
             let is_ready = matches!(front.outcome, ThumbOutcome::Ready(_));
-            if is_ready && uploads >= UPLOADS_PER_FRAME {
+            if (is_ready && uploads >= UPLOADS_PER_FRAME) || started.elapsed() > POLL_BUDGET {
                 break;
             }
             let Some(result) = self.backlog.pop_front() else { break };
@@ -670,6 +679,7 @@ impl Gallery {
             sections: Vec::new(),
             sig: None,
             last_layout: Instant::now(),
+            layout_cost: Duration::ZERO,
             layout: Layout::default(),
             order: Vec::new(),
             items: Vec::new(),
@@ -731,6 +741,8 @@ impl Gallery {
             return;
         }
         self.filter = filter;
+        // The user asked: lay it out at once.
+        self.sig = None;
         self.library_changed();
         self.scroll_to_top();
     }
@@ -739,11 +751,17 @@ impl Gallery {
         self.set_filter(Filter::default());
     }
 
-    /// Chip counts over the whole library, recomputed when it changes or the day rolls over.
+    /// The layout does not show the latest library yet.
+    pub fn is_stale(&self) -> bool {
+        self.sig.is_none_or(|s| s.lib != self.lib_version)
+    }
+
+    /// Chip counts over the whole library, recomputed with the layout or when the day rolls over.
     pub fn quick_counts(&mut self, library: &Library, since: SystemTime) -> &QuickCounts {
-        let stale = self.quick_counts.as_ref().is_none_or(|(v, s, _)| *v != self.lib_version || *s != since);
+        let version = self.sig.map_or(self.lib_version, |s| s.lib);
+        let stale = self.quick_counts.as_ref().is_none_or(|(v, s, _)| *v != version || *s != since);
         if stale {
-            self.quick_counts = Some((self.lib_version, since, library.quick_counts(since)));
+            self.quick_counts = Some((version, since, library.quick_counts(since)));
         }
         self.quick_counts.as_ref().map(|(_, _, c)| c).expect("set above")
     }
@@ -811,6 +829,10 @@ impl Gallery {
 
     /// Swaps in a rescan result; entries it no longer contains (or contains changed) are forgotten.
     pub fn replace_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
+        // Most rescans find what is listed already: nothing to lay out again.
+        if library.lists_exactly(&entries) {
+            return;
+        }
         let kept: HashSet<ThumbKey> = entries.iter().map(|e| e.thumb_key).collect();
         for old in library.iter() {
             if !kept.contains(&old.thumb_key) {
@@ -852,6 +874,13 @@ impl Gallery {
             pins: state.map_or(0, |s| s.pins.len()),
             collapsed: state.map_or(0, |s| s.collapsed.len()),
         }
+    }
+
+    /// What is left to wait before laying out new data; `None` when it may happen now.
+    fn relayout_wait(&self, dims_only: bool) -> Option<Duration> {
+        let spaced = if self.layout_cost > CHEAP_RELAYOUT { self.layout_cost * RELAYOUT_SPACING } else { Duration::ZERO };
+        let every = if dims_only { spaced.max(DIMS_RELAYOUT_EVERY) } else { spaced };
+        every.checked_sub(self.last_layout.elapsed()).filter(|d| !d.is_zero())
     }
 
     fn rebuild(&mut self, view: &View, sig: &LayoutSig) {
@@ -939,22 +968,29 @@ impl Gallery {
         self.reset_scroll = false;
 
         let mut relayout = self.sig != Some(sig);
+        // Only data arriving is held back, never what the user changed.
         if relayout
             && let Some(old) = self.sig
-            && (LayoutSig { dims: sig.dims, ..old }) == sig
-            && self.last_layout.elapsed() < DIMS_RELAYOUT_EVERY
+            && (LayoutSig { lib: sig.lib, dims: sig.dims, ..old }) == sig
+            && let Some(wait) = self.relayout_wait(old.lib == sig.lib)
         {
-            ui.ctx().request_repaint_after(DIMS_RELAYOUT_EVERY);
+            ui.ctx().request_repaint_after(wait);
             relayout = false;
         }
         if relayout {
+            let started = Instant::now();
             self.rebuild(&view, &sig);
+            self.layout_cost = started.elapsed();
             self.sig = Some(sig);
+            // The quick-filter chips were drawn before this frame's layout.
+            if self.quick_counts.as_ref().is_some_and(|(v, ..)| *v != sig.lib) {
+                ui.ctx().request_repaint();
+            }
             if forced_offset.is_none() && self.scroll_y > 0.5 {
                 forced_offset = self.anchored_offset_after_relayout();
             }
         }
-        if self.probe_dirty {
+        if self.probe_dirty && !self.is_stale() {
             self.update_probes(view.thumbs, view.library);
         }
 
@@ -1458,6 +1494,41 @@ mod tests {
         let pinned: Vec<_> = gallery.order().iter().zip(&gallery.items).filter(|(_, i)| i.pinned).collect();
         assert_eq!(pinned.len(), 1);
         assert!(pinned[0].0.ends_with("Sub/Cat.png"));
+    }
+
+    #[test]
+    fn an_identical_rescan_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_image(&dir.path().join("a.png"));
+        let (_ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        let version = gallery.lib_version;
+        gallery.replace_entries(&mut thumbs, &mut library, crate::library::scan(dir.path(), false).unwrap());
+        assert_eq!(gallery.lib_version, version);
+        write_image(&dir.path().join("b.png"));
+        gallery.replace_entries(&mut thumbs, &mut library, crate::library::scan(dir.path(), false).unwrap());
+        assert_eq!((gallery.lib_version, library.len()), (version + 1, 2));
+    }
+
+    #[test]
+    fn a_dear_layout_holds_new_files_back_but_not_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        write_image(&dir.path().join("a.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+
+        gallery.layout_cost = Duration::from_secs(60);
+        let fresh = dir.path().join("b.png");
+        write_image(&fresh);
+        gallery.apply_change(&mut thumbs, &mut library, &FsChange::Upsert(fresh), Instant::now());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!((gallery.order().len(), gallery.is_stale()), (1, true));
+
+        gallery.set_filter(Filter::named("png"));
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!((gallery.order().len(), gallery.is_stale()), (2, false));
     }
 
     #[test]
