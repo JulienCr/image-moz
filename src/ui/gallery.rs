@@ -1210,7 +1210,8 @@ impl Gallery {
             }
             let rect = rel.translate(origin);
             // By folder, not position: an open menu stays on its folder while a scan adds sections.
-            let id = Id::new(("section_header", self.id, &meta.label));
+            // The key tells the opened folder's header from a subfolder of the same name.
+            let id = Id::new(("section_header", self.id, &meta.key, &meta.label));
             let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             draw_header(ui, rect, response.hovered(), meta, self.arrivals.count(&meta.key), p);
             if response.clicked() {
@@ -1219,7 +1220,8 @@ impl Gallery {
             // The opened folder, keyed ".", is never ignored.
             if meta.key != "." {
                 response.context_menu(|ui| {
-                    for pattern in ignored::proposals(&meta.label) {
+                    let opened = view.root.file_name().map(|n| n.to_string_lossy());
+                    for pattern in ignored::proposals(opened.as_deref(), &meta.label) {
                         if ui.button(format!("Ignorer « {pattern} »")).clicked() {
                             out.ignore = Some(pattern);
                             ui.close();
@@ -1496,8 +1498,23 @@ mod tests {
         flat: bool,
         config: &mut Config,
     ) {
+        run(ctx, thumbs, gallery, library, dir, flat, config, Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        ctx: &Context,
+        thumbs: &mut Thumbs,
+        gallery: &mut Gallery,
+        library: &Library,
+        dir: &Path,
+        flat: bool,
+        config: &mut Config,
+        events: Vec<egui::Event>,
+    ) {
         let selection = Selection::default();
         let raw = eframe::egui::RawInput {
+            events,
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
             ..Default::default()
         };
@@ -1603,6 +1620,32 @@ mod tests {
         assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 1);
         gallery.apply_change(&mut thumbs, &mut library, &FsChange::Remove(a), Instant::now());
         assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 0);
+    }
+
+    #[test]
+    fn a_subfolder_named_like_the_opened_folder_leaves_both_headers_clickable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("textures");
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        write_image(&root.join("a.png"));
+        write_image(&root.join("textures/b.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(root.clone(), true);
+        library.replace_all(crate::library::scan(&root, true).unwrap());
+        let mut config = Config::default();
+        let click = |ctx: &Context, thumbs: &mut Thumbs, gallery: &mut Gallery, config: &mut Config, at| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]] {
+                run(ctx, thumbs, gallery, &library, &root, false, config, events);
+            }
+        };
+        click(&ctx, &mut thumbs, &mut gallery, &mut config, pos2(20.0, layout::HEADER_H / 2.0));
+        assert_eq!(config.folder(&root).map(|s| s.collapsed.len()), Some(1), "the first header folds");
     }
 
     #[test]

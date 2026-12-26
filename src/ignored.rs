@@ -74,18 +74,30 @@ impl Ignored {
     }
 }
 
-/// What to offer to ignore from the folder at `rel_dir`: that name, its family inside its parent,
-/// and its family anywhere. A family is the name up to its last `-` or `_`, then `*`.
-pub fn proposals(rel_dir: &str) -> Vec<String> {
-    let mut parts = rel_dir.rsplit('/').filter(|p| !p.is_empty());
-    let Some(name) = parts.next() else { return Vec::new() };
-    let family = name
-        .rfind(['-', '_'])
-        .filter(|&at| at > 0 && at + 1 < name.len())
-        .map(|at| format!("{}*", &name[..=at]));
-    let mut offered = vec![name.to_owned()];
-    offered.extend(parts.next().map(|parent| format!("{parent}/{}", family.as_deref().unwrap_or(name))));
-    offered.extend(family);
+/// The name up to its last `-` or `_`, then `*`; `None` without a suffix to drop.
+fn family(name: &str) -> Option<String> {
+    let at = name.rfind(['-', '_']).filter(|&at| at > 0 && at + 1 < name.len())?;
+    Some(format!("{}*", &name[..=at]))
+}
+
+/// What to offer to ignore from the folder at `rel_dir` below the folder named `opened`: that
+/// folder with its parent, then the family of it, or of its nearest ancestor below `opened` that
+/// has one, with its parent and alone.
+pub fn proposals(opened: Option<&str>, rel_dir: &str) -> Vec<String> {
+    let names: Vec<&str> = opened.into_iter().chain(rel_dir.split('/').filter(|p| !p.is_empty())).collect();
+    let first_below = usize::from(opened.is_some());
+    let with_parent = |at: usize, name: &str| match at.checked_sub(1) {
+        Some(parent) => format!("{}/{name}", names[parent]),
+        None => name.to_owned(),
+    };
+    let Some(last) = names.len().checked_sub(1).filter(|&last| last >= first_below) else { return Vec::new() };
+    let mut offered = vec![with_parent(last, names[last])];
+    if let Some((at, family)) = (first_below..=last).rev().find_map(|at| Some((at, family(names[at])?))) {
+        if at > 0 {
+            offered.push(with_parent(at, &family));
+        }
+        offered.push(family);
+    }
     offered
 }
 
@@ -147,13 +159,25 @@ mod tests {
     }
 
     #[test]
-    fn a_header_offers_the_folder_then_its_family_with_and_without_the_parent() {
-        assert_eq!(proposals("chrome-aZ3"), ["chrome-aZ3", "chrome-*"]);
-        assert_eq!(proposals("w/realp/chrome-aZ3"), ["chrome-aZ3", "realp/chrome-*", "chrome-*"]);
-        assert_eq!(proposals("shots/tmp_user_9"), ["tmp_user_9", "shots/tmp_user_*", "tmp_user_*"]);
-        assert_eq!(proposals("a/cache"), ["cache", "a/cache"]);
-        assert_eq!(proposals("-x"), ["-x"]);
-        assert_eq!(proposals("x-"), ["x-"]);
-        assert!(proposals("").is_empty());
+    fn a_header_offers_the_folder_with_its_parent_then_the_family_both_ways() {
+        let offers = |rel: &str| proposals(Some("realp"), rel);
+        assert_eq!(offers("chrome-aZ3"), ["realp/chrome-aZ3", "realp/chrome-*", "chrome-*"]);
+        assert_eq!(offers("w/tmp_user_9"), ["w/tmp_user_9", "w/tmp_user_*", "tmp_user_*"]);
+        assert_eq!(offers("shots"), ["realp/shots"]);
+        assert_eq!(offers("a/cache"), ["a/cache"]);
+        assert_eq!(offers("-x"), ["realp/-x"]);
+        assert_eq!(offers("x-"), ["realp/x-"]);
+        assert!(offers("").is_empty());
+    }
+
+    #[test]
+    fn a_header_deep_in_a_profile_offers_the_family_of_the_profile() {
+        let offers = proposals(Some("w"), "realp/chrome-9wNBx8/Default/Cache");
+        assert_eq!(offers, ["Default/Cache", "realp/chrome-*", "chrome-*"]);
+        // The opened folder is never ignored: its own suffix offers nothing.
+        assert_eq!(proposals(Some("chrome-opened"), "keep"), ["chrome-opened/keep"]);
+        // A disk root has no name to be a parent.
+        assert_eq!(proposals(None, "chrome-a"), ["chrome-a", "chrome-*"]);
+        assert_eq!(proposals(None, "cache"), ["cache"]);
     }
 }
