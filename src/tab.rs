@@ -1,5 +1,7 @@
 //! One open folder (`Tab`) and the tabs of one window (`WindowState`).
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -408,7 +410,7 @@ impl Tab {
     /// Tile id of `path` in the current gallery order.
     fn position_of(&self, path: &Path) -> Option<usize> {
         let listed = &self.library.get(path)?.path;
-        self.gallery.order().iter().position(|p| p == listed)
+        self.gallery.order().iter().position(|p| p.as_os_str() == listed.as_os_str())
     }
 
     /// Call after the gallery was laid out: selects and scrolls to the awaited image.
@@ -539,12 +541,21 @@ impl Tab {
         if version == self.order_snapshot.0 {
             return;
         }
+        // Listed paths compare as text: comparing or hashing 100k `Path`s takes too long.
         let new_order = self.gallery.order();
-        if new_order != self.order_snapshot.1.as_slice() {
-            let positions: std::collections::HashMap<&PathBuf, usize> =
-                new_order.iter().enumerate().map(|(i, p)| (p, i)).collect();
-            let old = &self.order_snapshot.1;
-            self.selection.remap(|i| old.get(i).and_then(|p| positions.get(p).copied()));
+        let old = &self.order_snapshot.1;
+        let same = old.len() == new_order.len() && old.iter().zip(new_order).all(|(a, b)| a.as_os_str() == b.as_os_str());
+        if !same {
+            let held: HashSet<&OsStr> = self.selection.positions().filter_map(|i| old.get(i)).map(|p| p.as_os_str()).collect();
+            if !held.is_empty() {
+                let positions: HashMap<&OsStr, usize> = new_order
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| held.contains(p.as_os_str()))
+                    .map(|(i, p)| (p.as_os_str(), i))
+                    .collect();
+                self.selection.remap(|i| old.get(i).and_then(|p| positions.get(p.as_os_str()).copied()));
+            }
             ctx.request_repaint();
         }
         self.order_snapshot = (version, self.gallery.order().to_vec());

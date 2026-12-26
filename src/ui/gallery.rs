@@ -1055,7 +1055,7 @@ impl Gallery {
 
     fn anchored_offset_after_relayout(&self) -> Option<f32> {
         let (path, screen_y) = self.anchor.as_ref()?;
-        let id = self.order.iter().position(|p| p == path)?;
+        let id = self.order.iter().position(|p| p.as_os_str() == path.as_os_str())?;
         let tile = self.layout.tiles.iter().find(|t| t.id == id)?;
         Some(anchored_offset(tile.rect.min.y, *screen_y, self.layout.height, self.viewport_h))
     }
