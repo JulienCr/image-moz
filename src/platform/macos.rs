@@ -1,4 +1,4 @@
-//! Window, cursor and screen helpers on macOS; clipboard, drag out and shell are not wired up yet.
+//! Clipboard, shell, window, cursor and screen helpers on macOS; drag out is not wired up yet.
 //!
 //! The desktop unit is the point, origin at the top left of the primary screen, y down.
 //! A window handle is its `windowNumber`: a stale one matches nothing.
@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use dispatch2::DispatchQueue;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSView, NSWindow, NSWindowStyleMask};
-use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{
+    NSApplication, NSEvent, NSPasteboard, NSPasteboardItem, NSPasteboardTypeFileURL, NSPasteboardTypePNG,
+    NSPasteboardTypeString, NSPasteboardWriting, NSScreen, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{NSArray, NSData, NSPoint, NSRect, NSSize, NSString, NSURL};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::geometry::PxRect;
@@ -22,42 +26,92 @@ pub enum PlatformError {
     Png(#[from] image::ImageError),
     #[error("clipboard format not available")]
     FormatMissing,
+    #[error("refusé par le presse-papiers")]
+    Refused,
 }
 
-pub fn copy_files_and_bitmap(
-    _files: &[PathBuf],
-    _bitmap: Option<&image::RgbaImage>,
+/// Between two lines of copied text.
+pub const LINE_BREAK: &str = "\n";
+
+/// Replaces `board` with one item per file, the first one also carrying the bitmap as PNG.
+fn write_files(
+    board: &NSPasteboard,
+    files: &[PathBuf],
+    bitmap: Option<&image::RgbaImage>,
 ) -> Result<(), PlatformError> {
-    Err(PlatformError::Unavailable)
+    // SAFETY: AppKit constants, never written.
+    let (url_type, png_type) = unsafe { (NSPasteboardTypeFileURL, NSPasteboardTypePNG) };
+    let mut items = Vec::with_capacity(files.len());
+    for path in files {
+        let url = NSURL::from_file_path(path).and_then(|url| url.absoluteString());
+        let item = NSPasteboardItem::new();
+        let url = url.ok_or(PlatformError::FormatMissing)?;
+        if !item.setString_forType(&url, url_type) {
+            return Err(PlatformError::Refused);
+        }
+        items.push(item);
+    }
+    let first = items.first().ok_or(PlatformError::FormatMissing)?;
+    if let Some(bitmap) = bitmap {
+        let mut png = Vec::new();
+        bitmap.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+        if !first.setData_forType(&NSData::with_bytes(&png), png_type) {
+            return Err(PlatformError::Refused);
+        }
+    }
+    let objects: Vec<Retained<ProtocolObject<dyn NSPasteboardWriting>>> =
+        items.into_iter().map(ProtocolObject::from_retained).collect();
+    board.clearContents();
+    board.writeObjects(&NSArray::from_retained_slice(&objects)).then_some(()).ok_or(PlatformError::Refused)
 }
 
-pub fn copy_text(_text: &str) -> Result<(), PlatformError> {
-    Err(PlatformError::Unavailable)
+fn write_text(board: &NSPasteboard, text: &str) -> Result<(), PlatformError> {
+    board.clearContents();
+    // SAFETY: an AppKit constant, never written.
+    let written = board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
+    written.then_some(()).ok_or(PlatformError::Refused)
 }
 
-pub fn clipboard_has_png() -> bool {
-    false
+/// Replaces the clipboard with a file list plus, optionally, the bitmap as PNG.
+pub fn copy_files_and_bitmap(
+    files: &[PathBuf],
+    bitmap: Option<&image::RgbaImage>,
+) -> Result<(), PlatformError> {
+    MainThreadMarker::new().ok_or(PlatformError::Unavailable)?;
+    write_files(&NSPasteboard::generalPasteboard(), files, bitmap)
 }
 
-pub fn clipboard_has_dib() -> bool {
-    false
-}
-
-pub fn read_file_list() -> Result<Vec<PathBuf>, PlatformError> {
-    Err(PlatformError::Unavailable)
-}
-
-pub fn read_text() -> Result<String, PlatformError> {
-    Err(PlatformError::Unavailable)
+pub fn copy_text(text: &str) -> Result<(), PlatformError> {
+    MainThreadMarker::new().ok_or(PlatformError::Unavailable)?;
+    write_text(&NSPasteboard::generalPasteboard(), text)
 }
 
 pub fn drag_files(_hwnd: isize, _files: &[PathBuf]) -> Result<(), PlatformError> {
     Err(PlatformError::Unavailable)
 }
 
-pub fn open_default(_path: &Path) {}
+/// Opens `path` with its default application; failures are logged, never raised.
+pub fn open_default(path: &Path) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    let opened = NSURL::from_file_path(path).is_some_and(|url| NSWorkspace::sharedWorkspace().openURL(&url));
+    if !opened {
+        log::warn!("cannot open {}", path.display());
+    }
+}
 
-pub fn reveal_in_file_manager(_path: &Path) {}
+/// Shows `path` selected in the Finder; failures are logged, never raised.
+pub fn reveal_in_file_manager(path: &Path) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // The Finder says nothing about a path it cannot select.
+    match NSURL::from_file_path(path).filter(|_| path.exists()) {
+        Some(url) => NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url])),
+        None => log::warn!("cannot reveal {}", path.display()),
+    }
+}
 
 /// An AppKit rectangle (origin bottom left of the primary screen, y up) in desktop space.
 pub fn flip(rect: NSRect, primary_height: f64) -> PxRect {
@@ -197,7 +251,130 @@ pub fn monitor_work_areas() -> Vec<PxRect> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use image::{Rgba, RgbaImage};
+    use objc2_app_kit::NSPasteboardTypeFileURL;
+
     use super::*;
+
+    /// A pasteboard of its own, never the user's; AppKit's are used by one test at a time.
+    struct Board(Retained<NSPasteboard>, #[allow(dead_code)] MutexGuard<'static, ()>);
+
+    impl Board {
+        fn new() -> Self {
+            static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+            let guard = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
+            Self(NSPasteboard::pasteboardWithUniqueName(), guard)
+        }
+    }
+
+    impl Drop for Board {
+        fn drop(&mut self) {
+            // SAFETY: no argument and no result; objc2 leaves this method out of its bindings.
+            let () = unsafe { objc2::msg_send![&*self.0, releaseGlobally] };
+        }
+    }
+
+    fn read_files(board: &NSPasteboard) -> Vec<PathBuf> {
+        let Some(items) = board.pasteboardItems() else { return Vec::new() };
+        // SAFETY: an AppKit constant, never written.
+        let kind = unsafe { NSPasteboardTypeFileURL };
+        items
+            .iter()
+            .filter_map(|item| NSURL::URLWithString(&*item.stringForType(kind)?)?.to_file_path())
+            .collect()
+    }
+
+    fn png_of(board: &NSPasteboard) -> Option<Vec<u8>> {
+        // SAFETY: an AppKit constant, never written.
+        board.dataForType(unsafe { NSPasteboardTypePNG }).map(|data| data.to_vec())
+    }
+
+    fn picture() -> RgbaImage {
+        RgbaImage::from_pixel(4, 4, Rgba([10, 20, 30, 255]))
+    }
+
+    /// Empty files, under names a URL has to escape.
+    fn files(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+        names
+            .iter()
+            .map(|name| {
+                let path = dir.join(name);
+                std::fs::write(&path, b"").unwrap();
+                path
+            })
+            .collect()
+    }
+
+    fn canonical(paths: &[PathBuf]) -> Vec<PathBuf> {
+        paths.iter().map(|path| path.canonicalize().unwrap()).collect()
+    }
+
+    #[test]
+    fn files_and_the_focused_picture_share_the_clipboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new();
+        let two = files(dir.path(), &["é a.png", "b #2 100%.png"]);
+        write_files(&board.0, &two, Some(&picture())).unwrap();
+        assert_eq!(canonical(&read_files(&board.0)), canonical(&two));
+        let png = png_of(&board.0).unwrap();
+        assert_eq!(image::load_from_memory(&png).unwrap().to_rgba8(), picture());
+        write_files(&board.0, &two[..1], None).unwrap();
+        assert_eq!(canonical(&read_files(&board.0)), canonical(&two[..1]));
+        assert!(png_of(&board.0).is_none(), "the earlier picture is gone");
+    }
+
+    #[test]
+    fn one_file_with_its_picture_is_a_single_item() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new();
+        let one = files(dir.path(), &["a.png"]);
+        write_files(&board.0, &one, Some(&picture())).unwrap();
+        assert_eq!(board.0.pasteboardItems().unwrap().len(), 1);
+        assert_eq!(canonical(&read_files(&board.0)), canonical(&one));
+        assert!(png_of(&board.0).is_some());
+    }
+
+    #[test]
+    fn three_files_without_a_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new();
+        let three = files(dir.path(), &["a.png", "b.png", "c.png"]);
+        write_files(&board.0, &three, None).unwrap();
+        assert_eq!(canonical(&read_files(&board.0)), canonical(&three));
+        assert!(png_of(&board.0).is_none());
+    }
+
+    #[test]
+    fn a_file_that_no_longer_exists_is_still_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let board = Board::new();
+        let gone = vec![dir.path().join("gone.png")];
+        write_files(&board.0, &gone, None).unwrap();
+        assert_eq!(read_files(&board.0), gone);
+    }
+
+    #[test]
+    fn several_paths_are_plain_text_only() {
+        let board = Board::new();
+        let text = ["/tmp/é a.png", "/tmp/b.png"].join(LINE_BREAK);
+        write_text(&board.0, &text).unwrap();
+        // SAFETY: an AppKit constant, never written.
+        let read = board.0.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
+        assert_eq!(read.to_string(), "/tmp/é a.png\n/tmp/b.png");
+        assert!(read_files(&board.0).is_empty());
+    }
+
+    #[test]
+    fn an_empty_file_list_leaves_the_clipboard_alone() {
+        let board = Board::new();
+        write_text(&board.0, "kept").unwrap();
+        assert!(matches!(write_files(&board.0, &[], None), Err(PlatformError::FormatMissing)));
+        // SAFETY: an AppKit constant, never written.
+        let read = board.0.stringForType(unsafe { NSPasteboardTypeString }).unwrap();
+        assert_eq!(read.to_string(), "kept");
+    }
 
     #[test]
     fn appkit_rectangles_are_flipped_from_the_primary_screen() {

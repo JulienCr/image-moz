@@ -51,6 +51,9 @@ pub enum PlatformError {
     FormatMissing,
 }
 
+/// Between two lines of copied text.
+pub const LINE_BREAK: &str = "\r\n";
+
 struct ClipboardGuard;
 
 impl ClipboardGuard {

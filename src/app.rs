@@ -1260,7 +1260,7 @@ impl ImageMozApp {
         if paths.is_empty() {
             return;
         }
-        let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
+        let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(platform::LINE_BREAK);
         let message = match platform::copy_text(&text) {
             Ok(()) => "Chemins copiés".to_string(),
             Err(e) => format!("Copie impossible : {e}"),
