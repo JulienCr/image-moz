@@ -1,13 +1,17 @@
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
+use std::fs::Metadata;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use crossbeam_channel::{RecvTimeoutError, Sender};
 use serde::{Deserialize, Serialize};
 
 use crate::formats::{is_supported, type_label};
-use crate::paths::fold;
+use crate::paths::{fold, listed_metadata};
 use crate::thumbs::{ThumbKey, key_for_folded};
 
 #[derive(Debug, Clone)]
@@ -156,38 +160,167 @@ fn rel_dir_of(root: &Path, path: &Path) -> Option<String> {
 }
 
 pub(crate) fn make_entry(path: &Path, rel_dir: String) -> Option<Entry> {
-    let meta = path.metadata().ok()?;
+    entry_of(path.to_path_buf(), rel_dir, path.metadata().ok()?)
+}
+
+fn entry_of(path: PathBuf, rel_dir: String, meta: Metadata) -> Option<Entry> {
     if !meta.is_file() {
         return None;
     }
     path.file_name()?;
     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let created = meta.created().ok();
-    Some(Entry { created, ..Entry::new(path.to_path_buf(), rel_dir, mtime, meta.len()) })
+    Some(Entry { created, ..Entry::new(path, rel_dir, mtime, meta.len()) })
 }
 
-fn walk(root: &Path, dir: &Path, recursive: bool, out: &mut Vec<Entry>) -> io::Result<()> {
-    for item in std::fs::read_dir(dir)? {
-        let item = item?;
-        let path = item.path();
-        let ft = item.file_type()?;
-        if ft.is_dir() {
-            if recursive && let Err(e) = walk(root, &path, true, out) {
-                log::warn!("skipping unreadable dir {}: {e}", path.display());
+/// Threads walking a tree; measured on 134k folders, more than this gains nothing.
+const WALKERS: usize = 6;
+/// Entries a walker hands over at once, so that one huge folder shows before it is read through.
+const CHUNK: usize = 256;
+/// Longest wait between two batches; the delay doubles up to it.
+const MAX_BATCH_EVERY: Duration = Duration::from_secs(1);
+
+/// Folders left to read, each with its `rel_dir`.
+#[derive(Default)]
+struct Queue {
+    dirs: Vec<(PathBuf, String)>,
+    /// Walkers reading a folder, which may still add to `dirs`.
+    busy: usize,
+}
+
+struct Walk<'a> {
+    recursive: bool,
+    stop: &'a AtomicBool,
+    queue: Mutex<Queue>,
+    more: Condvar,
+}
+
+impl Walk<'_> {
+    /// Reads one folder, handing its files to `tx` and returning its subfolders.
+    fn list(
+        &self,
+        dir: &Path,
+        rel: &str,
+        tx: &Sender<io::Result<Vec<Entry>>>,
+        subdirs: &mut Vec<(PathBuf, String)>,
+    ) -> io::Result<()> {
+        let mut found = Vec::new();
+        let result = std::fs::read_dir(dir).and_then(|items| {
+            for item in items {
+                if self.stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let item = item?;
+                let path = item.path();
+                let ft = item.file_type()?;
+                if ft.is_dir() {
+                    if self.recursive {
+                        let name = item.file_name();
+                        let name = name.to_string_lossy();
+                        let below = if rel.is_empty() { name.into_owned() } else { format!("{rel}/{name}") };
+                        subdirs.push((path, below));
+                    }
+                } else if is_supported(&path) {
+                    let meta = if ft.is_file() { listed_metadata(&item) } else { path.metadata() };
+                    found.extend(meta.ok().and_then(|m| entry_of(path, rel.to_owned(), m)));
+                    if found.len() >= CHUNK {
+                        let _ = tx.send(Ok(std::mem::take(&mut found)));
+                    }
+                }
             }
-        } else if is_supported(&path)
-            && let Some(rel) = rel_dir_of(root, &path)
-        {
-            out.extend(make_entry(&path, rel));
+            Ok(())
+        });
+        if !found.is_empty() {
+            let _ = tx.send(Ok(found));
+        }
+        result
+    }
+
+    /// Takes folders off the queue until none is left or the scan is stopped.
+    fn run(&self, tx: &Sender<io::Result<Vec<Entry>>>) {
+        let lock = || self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let (dir, rel) = {
+                let mut queue = lock();
+                loop {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(next) = queue.dirs.pop() {
+                        queue.busy += 1;
+                        break next;
+                    }
+                    if queue.busy == 0 {
+                        return;
+                    }
+                    queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let mut subdirs = Vec::new();
+            if let Err(e) = self.list(&dir, &rel, tx, &mut subdirs) {
+                if rel.is_empty() {
+                    // The root itself: the whole scan fails.
+                    let _ = tx.send(Err(e));
+                } else {
+                    log::warn!("skipping unreadable dir {}: {e}", dir.display());
+                }
+            }
+            let mut queue = lock();
+            queue.dirs.append(&mut subdirs);
+            queue.busy -= 1;
+            drop(queue);
+            self.more.notify_all();
         }
     }
-    Ok(())
+}
+
+/// Walks `root` on several threads; an unreadable `root` is the only error.
+///
+/// With `first_after`, what is found goes to `batch` as the walk goes, the first time after that
+/// delay, and only the rest is returned. Setting `stop` ends the walk early.
+pub fn scan_in_batches(
+    root: &Path,
+    recursive: bool,
+    stop: &AtomicBool,
+    first_after: Option<Duration>,
+    mut batch: impl FnMut(Vec<Entry>),
+) -> io::Result<Vec<Entry>> {
+    let walkers = if recursive { std::thread::available_parallelism().map_or(2, |n| n.get()).min(WALKERS) } else { 1 };
+    let queue = Queue { dirs: vec![(root.to_path_buf(), String::new())], busy: 0 };
+    let walk = Walk { recursive, stop, queue: Mutex::new(queue), more: Condvar::new() };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    std::thread::scope(|scope| {
+        for _ in 0..walkers {
+            let (walk, tx) = (&walk, tx.clone());
+            scope.spawn(move || walk.run(&tx));
+        }
+        drop(tx);
+        let mut pending = Vec::new();
+        let mut every = first_after.unwrap_or_default();
+        let mut due = Instant::now() + every;
+        loop {
+            let received = if pending.is_empty() || first_after.is_none() {
+                rx.recv().map_err(|_| RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_deadline(due)
+            };
+            match received {
+                Ok(Ok(mut found)) => pending.append(&mut found),
+                Ok(Err(e)) => return Err(e),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return Ok(pending),
+            }
+            if first_after.is_some() && !pending.is_empty() && Instant::now() >= due {
+                batch(std::mem::take(&mut pending));
+                every = (every * 2).min(MAX_BATCH_EVERY);
+                due = Instant::now() + every;
+            }
+        }
+    })
 }
 
 pub fn scan(root: &Path, recursive: bool) -> io::Result<Vec<Entry>> {
-    let mut out = Vec::new();
-    walk(root, root, recursive, &mut out)?;
-    Ok(out)
+    scan_in_batches(root, recursive, &AtomicBool::new(false), None, |_| {})
 }
 
 pub struct Library {
@@ -208,6 +341,15 @@ impl Library {
     pub fn replace_all(&mut self, entries: Vec<Entry>) {
         self.entries = HashMap::with_capacity(entries.len());
         self.spellings = HashMap::with_capacity(entries.len());
+        for entry in entries {
+            self.insert(entry);
+        }
+    }
+
+    /// Adds what a scan found on top of what is listed.
+    pub fn extend(&mut self, entries: Vec<Entry>) {
+        self.entries.reserve(entries.len());
+        self.spellings.reserve(entries.len());
         for entry in entries {
             self.insert(entry);
         }
@@ -433,6 +575,33 @@ mod tests {
     fn scan_missing_dir_is_err() {
         let d = tempfile::tempdir().unwrap();
         assert!(scan(&d.path().join("nope"), false).is_err());
+    }
+
+    #[test]
+    fn batches_and_the_rest_make_up_the_whole_tree() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..40 {
+            touch(&d.path().join(format!("{}/deep/{i}.png", i % 7)), 10);
+        }
+        touch(&d.path().join("root.png"), 10);
+        let mut names = Vec::new();
+        let take = |found: Vec<Entry>| found.into_iter().map(|e| (e.rel_dir, e.name)).collect::<Vec<_>>();
+        let rest = scan_in_batches(d.path(), true, &AtomicBool::new(false), Some(Duration::ZERO), |b| names.extend(take(b)));
+        names.extend(take(rest.unwrap()));
+        names.sort();
+        let mut whole = take(scan(d.path(), true).unwrap());
+        whole.sort();
+        assert_eq!(names, whole);
+        assert_eq!(whole.len(), 41);
+        assert!(whole.contains(&("3/deep".to_owned(), "3.png".to_owned())));
+    }
+
+    #[test]
+    fn a_stopped_scan_reads_nothing_more() {
+        let d = tempfile::tempdir().unwrap();
+        touch(&d.path().join("sub/a.png"), 10);
+        let found = scan_in_batches(d.path(), true, &AtomicBool::new(true), None, |_| {}).unwrap();
+        assert!(found.is_empty());
     }
 
     #[test]

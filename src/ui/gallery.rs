@@ -800,6 +800,15 @@ impl Gallery {
         self.library_changed();
     }
 
+    /// Adds what a first scan has found; none of it counts as new.
+    pub fn add_entries(&mut self, library: &mut Library, entries: Vec<Entry>) {
+        if entries.is_empty() {
+            return;
+        }
+        library.extend(entries);
+        self.library_changed();
+    }
+
     /// Swaps in a rescan result; entries it no longer contains (or contains changed) are forgotten.
     pub fn replace_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
         let kept: HashSet<ThumbKey> = entries.iter().map(|e| e.thumb_key).collect();

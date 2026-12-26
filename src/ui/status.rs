@@ -240,13 +240,14 @@ pub fn show(ui: &mut Ui, info: &StatusInfo) {
                 ui.label(text(selected_text(info.selected), p.accent));
             }
             ui.label(text(count_text(info.total, info.matching), p.text_muted));
+            if info.loading {
+                ui.label(text("Analyse en cours…", p.text_weak));
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 if let Some(message) = info.message {
                     ui.add(Label::new(text(message, p.text)).truncate());
                 } else if let Some(entry) = info.entry {
                     entry_info(ui, entry, info.recursive);
-                } else if info.loading {
-                    ui.label(text("Chargement…", p.text_weak));
                 }
             });
         });

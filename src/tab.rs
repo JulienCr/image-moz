@@ -3,8 +3,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui::{self, Context};
@@ -20,6 +20,28 @@ use crate::ui::gallery::{Gallery, Thumbs};
 use crate::watcher::FolderWatcher;
 
 type ScanResult = io::Result<Vec<Entry>>;
+
+/// Delay before a first scan shows what it has found so far.
+const FIRST_BATCH_AFTER: Duration = Duration::from_millis(100);
+
+enum Scanned {
+    /// Part of what a first scan has found.
+    Found(Vec<Entry>),
+    /// The end of a scan, with what `Found` has not carried.
+    Done(ScanResult),
+}
+
+/// A running scan; dropping it stops the walk.
+struct Scan {
+    results: Receiver<Scanned>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Scan {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
 
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -124,7 +146,7 @@ pub struct Tab {
     watcher: Option<FolderWatcher>,
     change_tx: Sender<FsChange>,
     changes: Receiver<FsChange>,
-    scan: Option<Receiver<ScanResult>>,
+    scan: Option<Scan>,
     scan_is_initial: bool,
     rescan_wanted: bool,
     /// Changes received while a scan runs; replayed on top of its result.
@@ -261,13 +283,21 @@ impl Tab {
     }
 
     fn start_scan(&mut self, ctx: &Context) {
-        let (tx, rx) = crossbeam_channel::bounded(1);
+        let (tx, results) = crossbeam_channel::unbounded();
         let (folder, recursive, wake) = (self.root.clone(), self.recursive, wake(ctx));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        // A rescan swaps the whole library at once; only a first scan has something to add to.
+        let first_after = self.scan_is_initial.then_some(FIRST_BATCH_AFTER);
         std::thread::spawn(move || {
-            let _ = tx.send(library::scan(&folder, recursive));
+            let rest = library::scan_in_batches(&folder, recursive, &stopped, first_after, |found| {
+                let _ = tx.send(Scanned::Found(found));
+                wake();
+            });
+            let _ = tx.send(Scanned::Done(rest));
             wake();
         });
-        self.scan = Some(rx);
+        self.scan = Some(Scan { results, stop });
     }
 
     fn note_arrivals(&mut self, count: usize) {
@@ -276,7 +306,8 @@ impl Tab {
         }
     }
 
-    /// Swaps in a scan result, keeping dims, error and highlight of unchanged files.
+    /// Ends a scan: a first one adds what is left, a rescan swaps the library for its result,
+    /// keeping dims, error and highlight of unchanged files.
     fn apply_scan(&mut self, ctx: &Context, thumbs: &mut Thumbs, result: ScanResult) {
         match result {
             Err(e) => {
@@ -291,28 +322,31 @@ impl Tab {
                 // A watcher that never started, or died with its folder, is re-armed here.
                 let needs_watcher = self.watcher.is_none() || self.folder_issue.is_some();
                 self.folder_issue = None;
-                let now = Instant::now();
-                let mut arrived = 0;
-                for entry in &mut entries {
-                    match self.library.get(&entry.path) {
-                        Some(old) if old.mtime == entry.mtime && old.size == entry.size => {
-                            entry.dims = old.dims;
-                            entry.triangles = old.triangles;
-                            entry.duration = old.duration;
-                            entry.no_preview = old.no_preview;
-                            entry.error = old.error;
-                            entry.arrived_at = old.arrived_at;
+                if self.scan_is_initial {
+                    self.gallery.add_entries(&mut self.library, entries);
+                } else {
+                    let now = Instant::now();
+                    let mut arrived = 0;
+                    for entry in &mut entries {
+                        match self.library.get(&entry.path) {
+                            Some(old) if old.mtime == entry.mtime && old.size == entry.size => {
+                                entry.dims = old.dims;
+                                entry.triangles = old.triangles;
+                                entry.duration = old.duration;
+                                entry.no_preview = old.no_preview;
+                                entry.error = old.error;
+                                entry.arrived_at = old.arrived_at;
+                            }
+                            Some(_) => {}
+                            None => {
+                                entry.arrived_at = Some(now);
+                                arrived += 1;
+                            }
                         }
-                        Some(_) => {}
-                        None if !self.scan_is_initial => {
-                            entry.arrived_at = Some(now);
-                            arrived += 1;
-                        }
-                        None => {}
                     }
+                    self.note_arrivals(arrived);
+                    self.gallery.replace_entries(thumbs, &mut self.library, entries);
                 }
-                self.note_arrivals(arrived);
-                self.gallery.replace_entries(thumbs, &mut self.library, entries);
                 if needs_watcher && self.arm_watcher(ctx) {
                     // Changes between the scan and the arming were not watched.
                     self.rescan_wanted = true;
@@ -343,13 +377,14 @@ impl Tab {
             scanner.poll();
             return;
         }
-        if let Some(scan) = &self.scan {
-            match scan.try_recv() {
-                Ok(result) => {
+        while let Some(scan) = &self.scan {
+            match scan.results.try_recv() {
+                Ok(Scanned::Found(entries)) => self.gallery.add_entries(&mut self.library, entries),
+                Ok(Scanned::Done(result)) => {
                     self.scan = None;
                     self.apply_scan(ctx, thumbs, result);
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     log::error!("scan thread died without a result");
                     self.scan = None;
