@@ -27,6 +27,9 @@ pub fn extensions() -> impl Iterator<Item = &'static str> {
     listed.into_iter().flatten().copied()
 }
 
+/// Largest image the hand-rolled and OS decoders allocate for.
+pub(crate) const MAX_PIXELS: u64 = 1 << 28;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
     Image,

@@ -18,9 +18,8 @@ use windows::Win32::System::Com::{
 use windows::core::PCWSTR;
 
 use super::Codec;
-use crate::formats::DecodeError;
+use crate::formats::{DecodeError, MAX_PIXELS};
 
-const MAX_PIXELS: u64 = 1 << 28;
 const HEIF_EXTENSIONS: &str = "Extensions d'image HEIF (et Extensions vidéo HEVC)";
 const AVIF_EXTENSIONS: &str = "Extension vidéo AV1 (ou Extensions d'image AVIF)";
 
