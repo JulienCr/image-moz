@@ -65,7 +65,7 @@ pub enum DecodeError {
     Svg(String),
     #[error("psd error: {0}")]
     Psd(String),
-    #[error("wic error: {0}")]
+    #[error("{0}")]
     SystemImage(String),
     #[error("Codec manquant : installez « {0} » depuis le Microsoft Store")]
     MissingCodec(&'static str),
@@ -489,13 +489,25 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn decode_avif_when_the_codec_is_installed() {
-        let path = image_fixture("tiny.avif");
+        red_and_blue_halves("tiny.avif");
+    }
+
+    #[test]
+    fn decode_heic_when_the_codec_is_installed() {
+        red_and_blue_halves("tiny.heic");
+    }
+
+    /// 16x16, left half red. Skipped where the codec is optional, which is never macOS.
+    fn red_and_blue_halves(name: &str) {
+        let path = image_fixture(name);
         match decode(&path) {
             Err(DecodeError::MissingCodec(name)) => {
-                eprintln!("skipped: no AVIF codec on this machine ({name})");
+                if cfg!(target_os = "macos") {
+                    panic!("macOS ships the codec: {name}");
+                }
+                eprintln!("skipped: no codec on this machine ({name})");
                 assert!(matches!(dimensions(&path), Err(DecodeError::MissingCodec(_))));
             }
             Err(e) => panic!("{e}"),
