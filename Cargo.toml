@@ -19,7 +19,7 @@ image = { version = "0.25.10", default-features = false, features = ["png", "jpe
 log = "0.4.34"
 notify = "8.2.1"
 notify-debouncer-full = "0.7.0"
-pollster = "0.4.0"
+pollster = "1.0.3"
 psd = "0.3.5"
 quick-xml = "0.42.0"
 resvg = "0.50.0"
