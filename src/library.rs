@@ -4,7 +4,7 @@ use std::fs::Metadata;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crossbeam_channel::{RecvTimeoutError, Sender};
@@ -189,6 +189,16 @@ struct Queue {
     busy: usize,
 }
 
+/// A folder being read: given back even if reading it panics, or the other walkers wait for ever.
+struct Reading<'a, 'b>(&'a Walk<'b>);
+
+impl Drop for Reading<'_, '_> {
+    fn drop(&mut self) {
+        self.0.lock().busy -= 1;
+        self.0.more.notify_all();
+    }
+}
+
 struct Walk<'a> {
     recursive: bool,
     ignored: &'a Ignored,
@@ -214,6 +224,8 @@ impl Walk<'_> {
                 }
                 let item = item?;
                 let path = item.path();
+                #[cfg(test)]
+                tests::injected_fault(&path)?;
                 let ft = item.file_type()?;
                 if ft.is_dir() {
                     if self.recursive && !self.ignored.matches(&path) {
@@ -238,12 +250,15 @@ impl Walk<'_> {
         result
     }
 
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Takes folders off the queue until none is left or the scan is stopped.
     fn run(&self, tx: &Sender<io::Result<Vec<Entry>>>) {
-        let lock = || self.queue.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let (dir, rel) = {
-                let mut queue = lock();
+                let mut queue = self.lock();
                 loop {
                     if self.stop.load(Ordering::Relaxed) {
                         return;
@@ -258,20 +273,18 @@ impl Walk<'_> {
                     queue = self.more.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            let _reading = Reading(self);
             let mut subdirs = Vec::new();
             if let Err(e) = self.list(&dir, &rel, tx, &mut subdirs) {
                 if rel.is_empty() {
-                    // The root itself: the whole scan fails.
+                    // The root itself: the whole scan fails, so its subfolders are not worth reading.
                     let _ = tx.send(Err(e));
+                    subdirs.clear();
                 } else {
                     log::warn!("skipping unreadable dir {}: {e}", dir.display());
                 }
             }
-            let mut queue = lock();
-            queue.dirs.append(&mut subdirs);
-            queue.busy -= 1;
-            drop(queue);
-            self.more.notify_all();
+            self.lock().dirs.append(&mut subdirs);
         }
     }
 }
@@ -547,6 +560,57 @@ mod tests {
     use std::fs::{self, File};
     use std::time::Duration;
 
+    /// Fails the listing, or panics, on a file named for it; no real disk does that on demand.
+    pub(super) fn injected_fault(path: &Path) -> io::Result<()> {
+        match path.file_name().and_then(|n| n.to_str()) {
+            Some("injected-panic") => panic!("injected"),
+            Some("injected-error") => Err(io::Error::other("injected")),
+            _ => Ok(()),
+        }
+    }
+
+    #[test]
+    fn a_walker_that_panics_ends_the_scan_instead_of_hanging_it() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..50 {
+            touch(&d.path().join(format!("{i}/a.png")), 10);
+        }
+        touch(&d.path().join("7/deep/injected-panic"), 10);
+        let root = d.path().to_path_buf();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        std::thread::spawn(move || {
+            let ended = std::panic::catch_unwind(|| scan(&root, true).map(|e| e.len()));
+            let _ = tx.send(ended.is_err());
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(20)), Ok(true), "the scan must end, in a panic");
+    }
+
+    #[test]
+    fn a_root_that_fails_half_read_is_an_error_and_is_not_walked() {
+        let d = tempfile::tempdir().unwrap();
+        touch(&d.path().join("sub/a.png"), 10);
+        touch(&d.path().join("injected-error"), 10);
+        // Listings come in no set order: the fault must come after a folder is queued.
+        let fault_first = || fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().file_name() == "injected-error";
+        for i in 0..200 {
+            if fault_first() {
+                touch(&d.path().join(format!("other{i}/a.png")), 10);
+            }
+        }
+        assert!(!fault_first(), "no listing order puts a folder first");
+        assert!(scan(d.path(), true).is_err());
+
+        let (ignored, stop) = (Ignored::default(), AtomicBool::new(false));
+        let queue = Queue { dirs: vec![(d.path().to_path_buf(), String::new())], busy: 0 };
+        let walk = Walk { recursive: true, ignored: &ignored, stop: &stop, queue: Mutex::new(queue), more: Condvar::new() };
+        let (tx, rx) = crossbeam_channel::unbounded();
+        walk.run(&tx);
+        drop(tx);
+        let sent: Vec<_> = rx.iter().collect();
+        assert!(sent.iter().any(Result::is_err));
+        assert!(sent.iter().flatten().flatten().all(|e| e.rel_dir.is_empty()), "no subfolder was read");
+    }
+
     /// A fixed "start of today" for the tests that build entries by hand.
     fn noon() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
@@ -616,10 +680,14 @@ mod tests {
             touch(&d.path().join(format!("{}/deep/{i}.png", i % 7)), 10);
         }
         touch(&d.path().join("root.png"), 10);
-        let mut names = Vec::new();
+        let (mut names, mut batches) = (Vec::new(), 0);
         let take = |found: Vec<Entry>| found.into_iter().map(|e| (e.rel_dir, e.name)).collect::<Vec<_>>();
         let (all, go) = (Ignored::default(), AtomicBool::new(false));
-        let rest = scan_in_batches(d.path(), true, &all, &go, Some(Duration::ZERO), |b| names.extend(take(b)));
+        let rest = scan_in_batches(d.path(), true, &all, &go, Some(Duration::ZERO), |b| {
+            batches += 1;
+            names.extend(take(b));
+        });
+        assert!(batches >= 1, "what is found first is handed over before the end");
         names.extend(take(rest.unwrap()));
         names.sort();
         let mut whole = take(scan(d.path(), true).unwrap());

@@ -164,6 +164,8 @@ pub struct Tab {
     /// Folders a recursive scan does not enter and whose changes are dropped.
     ignored: Arc<Ignored>,
     scan_is_initial: bool,
+    /// A scan of this library ended well: a later failure keeps what is listed.
+    has_listing: bool,
     rescan_wanted: bool,
     /// The user asked for the wanted rescan, so it does not wait.
     rescan_asked: bool,
@@ -217,6 +219,7 @@ impl Tab {
             scan: None,
             ignored: Arc::default(),
             scan_is_initial: true,
+            has_listing: false,
             rescan_wanted: false,
             rescan_asked: false,
             rescan_not_before: Instant::now(),
@@ -245,6 +248,7 @@ impl Tab {
         self.changes = rx;
         self.arm_watcher(ctx);
         self.scan_is_initial = true;
+        self.has_listing = false;
         self.start_scan(ctx);
     }
 
@@ -364,7 +368,7 @@ impl Tab {
             Err(e) => {
                 log::warn!("scan failed: {e}");
                 let missing = e.kind() == io::ErrorKind::NotFound;
-                if self.scan_is_initial || missing {
+                if !self.has_listing || missing {
                     self.gallery.replace_entries(thumbs, &mut self.library, Vec::new());
                     self.folder_issue = Some(if missing { FolderIssue::Missing } else { FolderIssue::Unreadable });
                 }
@@ -373,6 +377,7 @@ impl Tab {
                 // A watcher that never started, or died with its folder, is re-armed here.
                 let needs_watcher = self.watcher.is_none() || self.folder_issue.is_some();
                 self.folder_issue = None;
+                self.has_listing = true;
                 if self.scan_is_initial {
                     self.gallery.add_entries(&mut self.library, entries);
                 } else {
@@ -445,6 +450,8 @@ impl Tab {
                 Err(TryRecvError::Disconnected) => {
                     log::error!("scan thread died without a result");
                     self.scan = None;
+                    // What it listed stays: the next scan must swap it, or deletions never show.
+                    self.scan_is_initial = false;
                 }
             }
         }
@@ -943,6 +950,27 @@ mod tests {
         assert_eq!(tab.library.len(), 4);
         assert_eq!(tab.unseen, 0, "what comes back is not new");
         assert!(tab.library.get(&late).unwrap().arrived_at.is_none());
+    }
+
+    /// Puts the test in the scan thread's place, so that batches arrive when it says.
+    fn hand_scan(tab: &mut Tab) -> (Sender<Scanned>, Arc<AtomicBool>) {
+        let (tx, results) = crossbeam_channel::unbounded();
+        let stop = Arc::new(AtomicBool::new(false));
+        tab.scan = Some(Scan { results, stop: stop.clone(), started: Instant::now() });
+        (tx, stop)
+    }
+
+    #[test]
+    fn a_scan_thread_that_dies_leaves_the_next_scan_able_to_drop_files() {
+        let (root, d) = dirs(1);
+        let ctx = Context::default();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        drop(tx);
+        tab.pump(&ctx, &mut thumbs);
+        assert!(!tab.is_scanning() && !tab.scan_is_initial);
     }
 
     #[test]
