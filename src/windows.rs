@@ -614,6 +614,16 @@ mod tests {
         assert!(same_folder(&d[3], &shouted));
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_is_found_however_its_accents_are_composed() {
+        let root = tempfile::tempdir().unwrap();
+        let decomposed = root.path().join("e\u{301}te\u{301}");
+        std::fs::create_dir(&decomposed).unwrap();
+        let windows = Windows::new(state_of(&[decomposed]));
+        assert_eq!(windows.find_folder(&root.path().join("\u{e9}t\u{e9}")), Some((ROOT, 0)));
+    }
+
     #[test]
     fn the_session_lists_every_window_with_its_bounds_and_the_active_one() {
         let (_root, d) = dirs(3);

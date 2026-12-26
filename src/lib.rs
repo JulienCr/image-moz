@@ -10,6 +10,7 @@ pub mod library;
 pub mod media;
 pub mod model;
 pub mod openexr;
+pub mod paths;
 pub mod photoshop;
 pub mod platform;
 pub mod preview;

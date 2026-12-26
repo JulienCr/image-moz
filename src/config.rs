@@ -1,5 +1,6 @@
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::SortOrder;
+use crate::paths::fold;
 use crate::media::Volume;
 use crate::scratchpads::ScratchpadSettings;
 use crate::ui::theme::ThemeChoice;
@@ -114,7 +115,7 @@ fn absolute_lower(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    PathBuf::from(abs.to_string_lossy().to_lowercase())
+    PathBuf::from(fold(&abs.to_string_lossy()))
 }
 
 pub fn folder_key(folder: &Path) -> String {
@@ -406,6 +407,12 @@ mod tests {
     /// A path written the Windows way, with the separators of this OS.
     fn native(path: &str) -> PathBuf {
         PathBuf::from(path.replace('\\', std::path::MAIN_SEPARATOR_STR))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folder_key_ignores_how_accents_are_composed() {
+        assert_eq!(folder_key(Path::new("/a/dossier e\u{301}")), folder_key(Path::new("/a/dossier \u{e9}")));
     }
 
     #[test]

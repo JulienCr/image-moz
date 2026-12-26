@@ -7,6 +7,7 @@ use std::time::{Duration, Instant, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::formats::{is_supported, type_label};
+use crate::paths::fold;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -79,7 +80,7 @@ impl Filter {
     }
 
     fn matches(&self, e: &Entry, needle: &str) -> bool {
-        (needle.is_empty() || e.name.to_lowercase().contains(needle))
+        (needle.is_empty() || fold(&e.name).contains(needle))
             && self.since.is_none_or(|t| e.mtime >= t || e.created.is_some_and(|c| c >= t))
             && (self.types.is_empty() || type_label(&e.path).is_some_and(|l| self.types.contains(&l)))
     }
@@ -94,10 +95,10 @@ pub struct QuickCounts {
 }
 
 fn comp_key(c: Component) -> String {
-    c.as_os_str().to_string_lossy().to_lowercase()
+    fold(&c.as_os_str().to_string_lossy())
 }
 
-/// Lowercased map key; Windows paths are case-insensitive.
+/// Folded map key; paths are case-insensitive.
 fn map_key(path: &Path) -> PathBuf {
     path.components().map(comp_key).collect()
 }
@@ -257,7 +258,7 @@ impl Library {
 
     /// Entries grouped by folder, keeping those that match `filter`.
     pub fn sections(&self, sort: SortOrder, filter: &Filter, flat: bool) -> Vec<Section> {
-        let needle = filter.text.trim().to_lowercase();
+        let needle = fold(filter.text.trim());
         let mut groups: HashMap<&str, Vec<&Entry>> = HashMap::new();
         for e in self.entries.values().filter(|e| filter.matches(e, &needle)) {
             groups.entry(if flat { "" } else { e.rel_dir.as_str() }).or_default().push(e);
@@ -337,6 +338,16 @@ mod tests {
         assert_eq!(es.len(), 1);
         assert_eq!(es[0].name, "a.png");
         assert_eq!(es[0].rel_dir, "");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_composed_filter_finds_a_decomposed_name() {
+        let d = tempfile::tempdir().unwrap();
+        touch(&d.path().join("e\u{301}te\u{301}.png"), 10);
+        let lib = lib_of(d.path(), false);
+        let sections = lib.sections(SortOrder::NameAsc, &Filter::named("\u{e9}t\u{e9}"), false);
+        assert_eq!(sections.iter().map(|s| s.items.len()).sum::<usize>(), 1);
     }
 
     #[test]

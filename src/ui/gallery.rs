@@ -19,6 +19,7 @@ use crate::formats;
 use crate::config::{self, Config};
 use crate::layout::{self, BentoRule, Layout, LayoutItem, LayoutKind, LayoutSection};
 use crate::library::{Entry, Filter, FsChange, Library, QuickCounts, Section, SortOrder};
+use crate::paths::fold;
 use crate::selection::Selection;
 use crate::thumbs::{
     DiskCache, ThumbJob, ThumbKey, ThumbOutcome, ThumbPipeline, ThumbResult, key_for,
@@ -239,7 +240,7 @@ fn root_name(root: &Path) -> String {
 }
 
 fn collapse_key(rel_dir: &str) -> String {
-    if rel_dir.is_empty() { ".".to_string() } else { rel_dir.to_lowercase() }
+    if rel_dir.is_empty() { ".".to_string() } else { fold(rel_dir) }
 }
 
 fn fit(rect: Rect, size: Vec2) -> Rect {
