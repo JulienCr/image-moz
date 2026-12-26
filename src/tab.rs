@@ -416,7 +416,11 @@ impl Tab {
         let changes: Vec<FsChange> = self.changes.try_iter().collect();
         for change in changes {
             match change {
-                FsChange::Rescan => self.rescan_wanted = true,
+                FsChange::Rescan => {
+                    self.rescan_wanted = true;
+                    // The opened folder itself came or went: that cannot wait out a rest.
+                    self.rescan_asked |= self.root.is_dir() == self.folder_issue.is_some();
+                }
                 change if self.scan.is_some() => self.deferred.push(change),
                 change => self.apply_change(thumbs, &change),
             }
@@ -937,6 +941,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert!(tab.is_scanning(), "asked during a scan: runs right after it");
+    }
+
+    #[test]
+    fn a_vanished_folder_is_noticed_without_resting() {
+        let (root, d) = dirs(1);
+        let ctx = Context::default();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let mut thumbs = Thumbs::with_cache(&ctx, cache);
+        let mut tab = scanned_tab(&ctx, &mut thumbs, &d[0]);
+        std::fs::remove_dir(&d[0]).unwrap();
+        tab.change_tx.send(FsChange::Rescan).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert!(tab.is_scanning());
     }
 
     #[test]
