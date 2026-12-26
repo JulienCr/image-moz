@@ -1279,7 +1279,7 @@ impl ImageMozApp {
                 };
                 self.notify(&ctx, self.cur, message);
             }
-            Some(scratchpads_ui::RowEvent::Reveal(path)) => platform::reveal_in_explorer(&path),
+            Some(scratchpads_ui::RowEvent::Reveal(path)) => platform::reveal_in_file_manager(&path),
             None => {}
         }
     }
@@ -1439,7 +1439,7 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
     if let Some(id) = out.reveal
         && let Some(path) = tab.gallery.order().get(id)
     {
-        platform::reveal_in_explorer(&absolute(path));
+        platform::reveal_in_file_manager(&absolute(path));
     }
 }
 

@@ -93,6 +93,7 @@ fn is_wsl_path(path: &Path) -> bool {
 }
 
 /// The UNC target of a mapped drive letter (`Z:` to `\\wsl.localhost\Ubuntu`), if `path` is on one.
+#[cfg(windows)]
 fn mapped_remote(path: &Path) -> Option<String> {
     use windows::Win32::NetworkManagement::WNet::WNetGetConnectionW;
     use windows::core::{PCWSTR, PWSTR};
@@ -112,6 +113,11 @@ fn mapped_remote(path: &Path) -> Option<String> {
     }
     let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
     Some(String::from_utf16_lossy(&buffer[..end]))
+}
+
+#[cfg(not(windows))]
+fn mapped_remote(_path: &Path) -> Option<String> {
+    None
 }
 
 /// Watches a folder and forwards stabilized changes; dropping it stops watching.

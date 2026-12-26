@@ -298,7 +298,7 @@ pub fn open_default(path: &Path) {
 }
 
 /// Shows `path` selected in Explorer. Explorer exits with 1 even on success, so the code is ignored.
-pub fn reveal_in_explorer(path: &Path) {
+pub fn reveal_in_file_manager(path: &Path) {
     let arg = format!("/select,\"{}\"", path.display());
     if let Err(e) = std::process::Command::new("explorer.exe")
         .raw_arg(arg)

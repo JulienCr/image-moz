@@ -17,6 +17,7 @@ use windows::Win32::System::Com::{
 };
 use windows::core::PCWSTR;
 
+use super::Codec;
 use crate::formats::DecodeError;
 
 const MAX_PIXELS: u64 = 1 << 28;
@@ -30,24 +31,7 @@ const MISSING_CODEC_HRESULTS: [u32; 3] = [
     0xC00D_5212, // MF_E_TOPO_CODEC_NOT_FOUND
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Codec {
-    Heif,
-    Avif,
-}
-
 impl Codec {
-    /// Codec family from the `ftyp` box at the start of an ISO base media file.
-    pub fn sniff(head: &[u8]) -> Option<Codec> {
-        if head.get(4..8) != Some(b"ftyp") {
-            return None;
-        }
-        Some(match head.get(8..12) {
-            Some(b"avif" | b"avis") => Codec::Avif,
-            _ => Codec::Heif,
-        })
-    }
-
     fn store_extension(self) -> &'static str {
         match self {
             Codec::Heif => HEIF_EXTENSIONS,
@@ -100,7 +84,7 @@ fn with_frame<T>(
         if MISSING_CODEC_HRESULTS.contains(&(e.code().0 as u32)) {
             DecodeError::MissingCodec(codec.store_extension())
         } else {
-            DecodeError::Wic(e.to_string())
+            DecodeError::SystemImage(e.to_string())
         }
     })
 }
@@ -136,18 +120,5 @@ pub fn decode(path: &Path, codec: Codec) -> Result<RgbaImage, DecodeError> {
         unsafe { converter.CopyPixels(std::ptr::null(), w * 4, &mut raw)? };
         Ok((w, h, raw))
     })?;
-    RgbaImage::from_raw(w, h, raw).ok_or_else(|| DecodeError::Wic("bad pixel buffer".into()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sniffs_the_codec_family() {
-        assert_eq!(Codec::sniff(b"\0\0\0\x1cftypavif\0\0\0\0"), Some(Codec::Avif));
-        assert_eq!(Codec::sniff(b"\0\0\0\x18ftypheic\0\0\0\0"), Some(Codec::Heif));
-        assert_eq!(Codec::sniff(b"\0\0\0\x18ftypmif1\0\0\0\0"), Some(Codec::Heif));
-        assert_eq!(Codec::sniff(b"RIFF....WEBPVP8X"), None);
-    }
+    RgbaImage::from_raw(w, h, raw).ok_or_else(|| DecodeError::SystemImage("bad pixel buffer".into()))
 }

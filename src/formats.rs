@@ -10,7 +10,7 @@ use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
 use crate::media::reader as media;
-use crate::{openexr, photoshop, svg, wic};
+use crate::{openexr, photoshop, svg, system_image};
 
 const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr", "svg", "psd", "heic",
@@ -59,7 +59,7 @@ pub enum DecodeError {
     #[error("psd error: {0}")]
     Psd(String),
     #[error("wic error: {0}")]
-    Wic(String),
+    SystemImage(String),
     #[error("Codec manquant : installez « {0} » depuis le Microsoft Store")]
     MissingCodec(&'static str),
     #[error("{0}")]
@@ -136,7 +136,7 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
             let head = read_head(path)?;
             match source(path, &head) {
                 Source::Psd => photoshop::dimensions(&head),
-                Source::Wic(codec) => wic::dimensions(path, codec),
+                Source::System(codec) => system_image::dimensions(path, codec),
                 Source::Svg => svg::dimensions(path),
                 Source::Raster if cgbi::is_cgbi(&head) => Ok(cgbi::dimensions(&head)?),
                 Source::Raster => {
@@ -177,7 +177,7 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
             let head = read_head(path)?;
             Ok(still(match source(path, &head) {
                 Source::Psd => photoshop::decode(path)?,
-                Source::Wic(codec) => wic::decode(path, codec)?,
+                Source::System(codec) => system_image::decode(path, codec)?,
                 Source::Svg => svg::decode(path)?,
                 Source::Raster if cgbi::is_cgbi(&head) => cgbi::decode(&std::fs::read(path)?)?,
                 Source::Raster => {
@@ -197,7 +197,7 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
 /// says the file is an image, and exports often carry a wrong one.
 enum Source {
     Psd,
-    Wic(wic::Codec),
+    System(system_image::Codec),
     Svg,
     Raster,
 }
@@ -205,8 +205,8 @@ enum Source {
 fn source(path: &Path, head: &[u8]) -> Source {
     if head.starts_with(b"8BPS") {
         Source::Psd
-    } else if let Some(codec) = wic::Codec::sniff(head) {
-        Source::Wic(codec)
+    } else if let Some(codec) = system_image::Codec::sniff(head) {
+        Source::System(codec)
     } else if extension(path).as_deref() == Some("svg") {
         Source::Svg
     } else {
@@ -495,7 +495,7 @@ mod tests {
         std::fs::write(&path, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic garbage").unwrap();
         match decode(&path) {
             Err(DecodeError::MissingCodec(name)) => assert!(name.contains("HEIF")),
-            Err(DecodeError::Wic(_)) => {}
+            Err(DecodeError::SystemImage(_)) => {}
             other => panic!("unexpected: {:?}", other.map(|d| d.image.dimensions())),
         }
     }
