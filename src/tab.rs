@@ -73,6 +73,14 @@ pub fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Whether this frame's input shows the user acting on their own.
+fn stepped_in(ctx: &Context) -> bool {
+    ctx.input(|i| {
+        let acts = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Key { pressed: true, .. });
+        i.pointer.any_pressed() || i.events.iter().any(acts)
+    })
+}
+
 pub fn wake(ctx: &Context) -> Arc<dyn Fn() + Send + Sync> {
     let ctx = ctx.clone();
     Arc::new(move || ctx.request_repaint())
@@ -518,6 +526,10 @@ impl Tab {
 
     /// Call after the gallery was laid out: selects and scrolls to the awaited image.
     pub fn resolve_pending_select(&mut self, ctx: &Context) {
+        // Whoever scrolls, clicks or types before the file is listed is no longer waiting for it.
+        if stepped_in(ctx) {
+            self.pending_select = None;
+        }
         self.keep_revealed(ctx);
         let Some(path) = &self.pending_select else { return };
         match self.position_of(path) {
@@ -539,11 +551,7 @@ impl Tab {
         let Some((path, scrolled)) = &self.revealing else { return };
         let (id, version) = (self.position_of(path), self.gallery.order_version());
         let held = id.is_some() && self.selection.focus() == id && self.selection.len() == 1;
-        let stepped_in = ctx.input(|i| {
-            let acts = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Key { pressed: true, .. });
-            i.pointer.any_pressed() || i.events.iter().any(acts)
-        });
-        if !held || stepped_in {
+        if !held || stepped_in(ctx) {
             self.revealing = None;
         } else if version != *scrolled {
             self.scroll_to = id;
@@ -559,10 +567,14 @@ impl Tab {
     }
 
     pub fn move_focus(&mut self, dir: Dir, extend: bool) {
-        let target = match self.focus_id() {
+        let mut target = match self.focus_id() {
             Some(from) => layout::neighbor(self.gallery.layout(), from, dir),
             None => Some(0),
         };
+        // Past the places left empty by files deleted since the last layout.
+        while let Some(empty) = target.filter(|&i| self.listed(i).is_none()) {
+            target = layout::neighbor(self.gallery.layout(), empty, dir);
+        }
         if let Some(target) = target {
             self.selection.move_to(target, extend);
             self.scroll_to = Some(target);
@@ -572,6 +584,8 @@ impl Tab {
     /// Opens the preview on tile `id`, or retargets an open one.
     pub fn show_preview(&mut self, ctx: &Context, id: usize) {
         let Some(path) = self.listed(id).cloned() else { return };
+        // Space, then whatever is done in the preview: the user has moved on.
+        (self.pending_select, self.revealing) = (None, None);
         let hint = self
             .library
             .get(&path)
@@ -594,9 +608,16 @@ impl Tab {
 
     pub fn step_preview(&mut self, ctx: &Context, delta: isize) {
         let Some(preview) = &self.preview else { return };
-        let target = preview.index.checked_add_signed(delta).filter(|&i| i < self.gallery.order().len());
-        if let Some(target) = target {
-            self.show_preview(ctx, target);
+        if delta == 0 {
+            return;
+        }
+        let mut at = preview.index;
+        while let Some(next) = at.checked_add_signed(delta).filter(|&i| i < self.gallery.order().len()) {
+            if self.listed(next).is_some() {
+                self.show_preview(ctx, next);
+                return;
+            }
+            at = next;
         }
     }
 
@@ -1100,13 +1121,7 @@ mod tests {
         assert_eq!(tab.selection.focus(), Some(300), "newer files sort first");
         assert!(tab.gallery.is_on_screen(300));
 
-        let wheel = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, 50.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: Default::default(),
-        };
-        draw(&ctx, &mut thumbs, &mut tab, vec![wheel]);
+        draw(&ctx, &mut thumbs, &mut tab, vec![wheel()]);
         assert!(tab.revealing.is_none());
         // Where the user's scrolling would have taken them.
         tab.gallery.scroll_to_top();
@@ -1115,6 +1130,51 @@ mod tests {
         draw(&ctx, &mut thumbs, &mut tab, Vec::new());
         assert_eq!(tab.selection.focus(), Some(600), "the selection stays on its file");
         assert!(!tab.gallery.is_on_screen(600), "and the view is the user's again");
+    }
+
+    fn wheel() -> egui::Event {
+        egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 50.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        }
+    }
+
+    #[test]
+    fn scrolling_before_the_wanted_file_is_listed_gives_up_on_it() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        let wanted = listed(&d[0], "wanted", 1, 10);
+        tab.select_when_listed(wanted[0].path.clone());
+        tx.send(Scanned::Found(listed(&d[0], "newer", 300, 20))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+
+        draw(&ctx, &mut thumbs, &mut tab, vec![wheel()]);
+        tx.send(Scanned::Found(wanted)).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!((tab.selection.focus(), tab.pending_select.is_some()), (None, false));
+        assert!(!tab.gallery.is_on_screen(300), "the view did not move to it");
+    }
+
+    #[test]
+    fn opening_the_preview_ends_the_reveal() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        let found = listed(&d[0], "a", 3, 10);
+        tab.select_when_listed(found[1].path.clone());
+        tx.send(Scanned::Found(found)).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert!(tab.revealing.is_some());
+        tab.open_preview(&ctx);
+        assert!(tab.revealing.is_none());
     }
 
     #[test]
@@ -1190,6 +1250,14 @@ mod tests {
         assert_eq!(tab.listed(1), None);
         tab.show_preview(&ctx, 1);
         assert!(tab.preview.is_none());
+
+        // The arrows and the preview step over the empty place.
+        tab.selection.click(0);
+        tab.move_focus(Dir::Right, false);
+        assert_eq!(tab.selection.focus(), Some(2));
+        tab.show_preview(&ctx, 0);
+        tab.step_preview(&ctx, 1);
+        assert_eq!(tab.preview.take().map(|p| p.path), Some(order[2].clone()));
         let (files, index) = tab.viewer_files(2).unwrap();
         assert_eq!((files.len(), index, &files[1].0), (2, 1, &order[2]));
         assert!(tab.viewer_files(1).is_none());

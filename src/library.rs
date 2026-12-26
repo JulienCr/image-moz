@@ -606,7 +606,7 @@ mod tests {
     pub(super) fn injected_fault(path: &Path) -> io::Result<()> {
         match path.file_name().and_then(|n| n.to_str()) {
             Some("injected-panic") => panic!("injected"),
-            Some("injected-error") => Err(io::Error::other("injected")),
+            Some("zz-injected-error") => Err(io::Error::other("injected")),
             _ => Ok(()),
         }
     }
@@ -631,9 +631,9 @@ mod tests {
     fn a_root_that_fails_half_read_is_an_error_and_is_not_walked() {
         let d = tempfile::tempdir().unwrap();
         touch(&d.path().join("sub/a.png"), 10);
-        touch(&d.path().join("injected-error"), 10);
+        touch(&d.path().join("zz-injected-error"), 10);
         // Listings come in no set order: the fault must come after a folder is queued.
-        let fault_first = || fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().file_name() == "injected-error";
+        let fault_first = || fs::read_dir(d.path()).unwrap().next().unwrap().unwrap().file_name() == "zz-injected-error";
         for i in 0..200 {
             if fault_first() {
                 touch(&d.path().join(format!("other{i}/a.png")), 10);
