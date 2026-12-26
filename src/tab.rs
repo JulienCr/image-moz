@@ -979,6 +979,8 @@ mod tests {
         tab.visible = false;
         settle(&ctx, &mut thumbs, &mut tab);
         assert_eq!(tab.library.len(), 3);
+        mute_watcher(&mut tab);
+        tab.rescan_wanted = false;
 
         let patterns = ["chrome-*".to_owned()];
         tab.set_ignored(&ctx, &mut thumbs, &patterns);
@@ -1000,8 +1002,14 @@ mod tests {
         assert!(tab.library.get(&late).unwrap().arrived_at.is_none());
     }
 
+    /// Cuts the real watcher off: its late events would land among the ones a test sends.
+    fn mute_watcher(tab: &mut Tab) {
+        (tab.change_tx, tab.changes) = crossbeam_channel::unbounded();
+    }
+
     /// Puts the test in the scan thread's place, so that batches arrive when it says.
     fn hand_scan(tab: &mut Tab) -> (Sender<Scanned>, Arc<AtomicBool>) {
+        mute_watcher(tab);
         let (tx, results) = crossbeam_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
         tab.scan = Some(Scan { results, stop: stop.clone(), started: Instant::now() });
