@@ -10,7 +10,7 @@ use super::preview_chrome as chrome;
 use super::theme;
 use super::{media_bar, waveform};
 use crate::formats::{self, MediaKind};
-use crate::media::Volume;
+use crate::media::{self, Volume};
 use crate::model::gpu::ModelRenderer;
 use crate::preview::{MediaMode, PreviewState, ViewTransform, fit_area};
 use crate::shortcuts;
@@ -135,6 +135,9 @@ fn paint_content(
 }
 
 fn error_text(path: &Path, message: &str) -> String {
+    if message == media::NOT_YET {
+        return message.to_owned();
+    }
     let what = match formats::kind(path) {
         Some(MediaKind::Model) => "Modèle",
         Some(MediaKind::Video) => "Vidéo",
@@ -207,6 +210,13 @@ mod tests {
         assert_eq!(error_text(Path::new("a.png"), "bad"), "Image illisible : bad");
         assert_eq!(error_text(Path::new("a.mp4"), "bad"), "Vidéo illisible : bad");
         assert_eq!(error_text(Path::new("a.wav"), "bad"), "Son illisible : bad");
+    }
+
+    #[test]
+    fn media_not_available_yet_is_not_called_unreadable() {
+        for path in ["a.mp4", "a.wav"] {
+            assert_eq!(error_text(Path::new(path), media::NOT_YET), "Lecture pas encore disponible sur Mac");
+        }
     }
 
     #[test]

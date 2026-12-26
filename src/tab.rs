@@ -388,7 +388,7 @@ impl Tab {
     }
 
     /// Ends a scan: a first one adds what is left, a rescan swaps the library for its result,
-    /// keeping dims, error and highlight of unchanged files.
+    /// keeping dims, failure and highlight of unchanged files.
     fn apply_scan(&mut self, ctx: &Context, thumbs: &mut Thumbs, result: ScanResult) {
         match result {
             Err(e) => {
@@ -417,6 +417,7 @@ impl Tab {
                                 entry.duration = old.duration;
                                 entry.no_preview = old.no_preview;
                                 entry.error = old.error;
+                                entry.unavailable = old.unavailable.clone();
                                 entry.arrived_at = old.arrived_at;
                             }
                             Some(_) => {}

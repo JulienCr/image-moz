@@ -9,7 +9,7 @@ use super::NOT_YET;
 use crate::formats::DecodeError;
 
 fn not_yet() -> DecodeError {
-    DecodeError::Media(NOT_YET.into())
+    DecodeError::Unavailable(NOT_YET.into())
 }
 
 pub fn video_dimensions(_path: &Path) -> Result<(u32, u32), DecodeError> {

@@ -379,18 +379,38 @@ fn draw_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, w
     }
 }
 
+/// [`draw_note`] for a sentence, wrapped to the tile; dropped when it cannot fit.
+fn draw_wrapped_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, note: &str, note_color: Color32) {
+    let tiny = rect.width().min(rect.height()) < 64.0;
+    let size = if tiny { 20.0 } else { 28.0 };
+    let icon = painter.layout_no_wrap(glyph.to_string(), theme::icon_font(size), glyph_color);
+    let width = (rect.width() - 8.0).max(1.0);
+    let mut job = LayoutJob::simple(note.to_string(), FontId::proportional(11.5), note_color, width);
+    job.halign = egui::Align::Center;
+    let text = painter.layout_job(job);
+    let icon_h = icon.size().y;
+    let with_note = !tiny && icon_h + 8.0 + text.size().y <= rect.height();
+    let total = icon_h + if with_note { 8.0 + text.size().y } else { 0.0 };
+    let top = rect.center().y - total / 2.0;
+    painter.galley(pos2(rect.center().x - icon.size().x / 2.0, top), icon, glyph_color);
+    if with_note {
+        painter.galley(pos2(rect.center().x, top + icon_h + 8.0), text, note_color);
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Placeholder {
+enum Placeholder<'a> {
     Loading,
     Unreadable,
     NoPreview,
+    Unavailable(&'a str),
 }
 
-struct TileLook {
+struct TileLook<'a> {
     texture: Option<(TextureId, Vec2)>,
     /// Image opacity, 0 to 1, during the fade-in.
     fade: f32,
-    placeholder: Placeholder,
+    placeholder: Placeholder<'a>,
     badge: Option<Cow<'static, str>>,
     hovered: bool,
     selected: bool,
@@ -400,7 +420,7 @@ struct TileLook {
     arrival: Option<f32>,
 }
 
-fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
+fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook<'_>, p: &Palette) {
     let radius = CornerRadius::same(TILE_RADIUS);
     painter.rect_filled(rect, radius, p.tile_placeholder);
     match (look.texture, look.placeholder) {
@@ -412,6 +432,10 @@ fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
         (None, Placeholder::NoPreview) => {
             let dim = p.text_weak.gamma_multiply(0.7);
             draw_note(painter, rect, icons::CUBE, dim, "pas d'aperçu", p.text_weak);
+        }
+        (None, Placeholder::Unavailable(reason)) => {
+            let dim = p.text_weak.gamma_multiply(0.7);
+            draw_wrapped_note(painter, rect, icons::CUBE, dim, reason, p.text_weak);
         }
         (None, Placeholder::Loading) => {}
     }
@@ -534,6 +558,9 @@ fn tooltip_ui(ui: &mut Ui, entry: &Entry, texture: Option<(TextureId, Vec2)>, re
         if recursive && !entry.rel_dir.is_empty() {
             ui.label(RichText::new(&entry.rel_dir).size(12.0).color(p.text_weak));
         }
+        if let Some(reason) = &entry.unavailable {
+            ui.label(RichText::new(reason).size(12.0).color(p.text_weak));
+        }
     });
 }
 
@@ -628,6 +655,7 @@ impl Thumbs {
                     ThumbOutcome::Ready(thumb) => {
                         entry.error = false;
                         entry.no_preview = false;
+                        entry.unavailable = None;
                         entry.triangles = thumb.triangles;
                         entry.duration = thumb.duration;
                         Some(thumb.orig_dims)
@@ -635,6 +663,10 @@ impl Thumbs {
                     ThumbOutcome::Dims(dims) => Some(*dims),
                     ThumbOutcome::Failed => {
                         entry.error = true;
+                        None
+                    }
+                    ThumbOutcome::Unavailable(reason) => {
+                        entry.unavailable = Some(reason.clone());
                         None
                     }
                     ThumbOutcome::NoPreview => {
@@ -993,6 +1025,7 @@ impl Gallery {
                 && e.dims.is_none()
                 && !e.error
                 && !e.no_preview
+                && e.unavailable.is_none()
             {
                 jobs.push(ThumbJob { path: path.clone(), key: e.thumb_key });
             }
@@ -1137,7 +1170,7 @@ impl Gallery {
             let key = entry.thumb_key;
             let in_view = rel.intersects(viewport);
             let loaded = view.thumbs.textures.contains(key);
-            if !loaded && !(entry.error || entry.no_preview) {
+            if !loaded && !(entry.error || entry.no_preview || entry.unavailable.is_some()) {
                 let job = ThumbJob { path: path.clone(), key };
                 if in_view {
                     near_jobs.push(job);
@@ -1162,6 +1195,8 @@ impl Gallery {
                 Placeholder::Unreadable
             } else if entry.no_preview {
                 Placeholder::NoPreview
+            } else if let Some(reason) = &entry.unavailable {
+                Placeholder::Unavailable(reason)
             } else {
                 Placeholder::Loading
             };
@@ -1806,8 +1841,10 @@ mod tests {
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
 
+        library.get_mut(&bad).unwrap().unavailable = Some("x".into());
         gallery.retry_failed(&mut thumbs, &mut library);
         assert!(!library.get(&bad).unwrap().error);
+        assert!(library.get(&bad).unwrap().unavailable.is_none());
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
     }
