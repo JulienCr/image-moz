@@ -456,7 +456,9 @@ fn ignored_label(count: usize) -> String {
 fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
     let p = theme::palette(ui.ctx());
     ui.set_width(IGNORED_WIDTH);
-    let (shown, pass) = (Id::new("ignored_shown"), ui.ctx().cumulative_pass_nr());
+    // Passes are counted per window, so is the last one the popup was shown in.
+    let shown = Id::new(("ignored_shown", ui.ctx().viewport_id()));
+    let pass = ui.ctx().cumulative_pass_nr();
     let just_opened = ui.data_mut(|d| d.get_temp::<u64>(shown)).is_none_or(|last| pass > last + 1);
     ui.data_mut(|d| d.insert_temp(shown, pass));
     let mut removed = None;
@@ -493,7 +495,8 @@ fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
         }
         field.request_focus();
     }
-    if just_opened {
+    // A click on a remove button took the focus too.
+    if just_opened || removed.is_some() {
         field.request_focus();
     }
     ui.data_mut(|d| d.insert_temp(id, draft));
@@ -643,6 +646,8 @@ pub fn show(
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::ViewportId;
+
     use super::*;
 
     #[test]
@@ -680,6 +685,42 @@ mod tests {
             frame(Vec::new());
         }
         assert_eq!(frame(Vec::new()), (vec!["chrome-*".to_owned(), "cache".to_owned()], true));
+    }
+
+    #[test]
+    fn the_ignored_popup_takes_the_keys_in_a_second_window_too() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        let mut settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut frame = |viewport: ViewportId, open: bool| {
+            let raw = eframe::egui::RawInput {
+                viewport_id: viewport,
+                viewports: std::iter::once((viewport, Default::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                ..Default::default()
+            };
+            let mut typing = false;
+            let _ = ctx.run_ui(raw, |ui| {
+                typing = ui.ctx().egui_wants_keyboard_input();
+                show(ui, &mut config, &mut settings, &mut String::new(), true);
+                if open {
+                    open_ignored(ui.ctx());
+                }
+            });
+            typing
+        };
+        // Many passes in the first window, its popup open, then a second window that is younger.
+        frame(ViewportId::ROOT, true);
+        for _ in 0..20 {
+            frame(ViewportId::ROOT, false);
+        }
+        assert!(frame(ViewportId::ROOT, false));
+        let second = ViewportId::from_hash_of("second");
+        frame(second, false);
+        frame(second, true);
+        frame(second, false);
+        assert!(frame(second, false), "the field has the focus there as well");
     }
 
     #[test]

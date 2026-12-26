@@ -1230,12 +1230,13 @@ impl Gallery {
                 *toggled = Some(meta.key.clone());
             }
             // The opened folder, keyed ".", is never ignored.
-            if meta.key != "." {
+            let opened = view.root.file_name().map(|n| n.to_string_lossy());
+            let offered = if meta.key == "." { Vec::new() } else { ignored::proposals(opened.as_deref(), &meta.label) };
+            if !offered.is_empty() {
                 response.context_menu(|ui| {
-                    let opened = view.root.file_name().map(|n| n.to_string_lossy());
-                    for pattern in ignored::proposals(opened.as_deref(), &meta.label) {
+                    for pattern in &offered {
                         if ui.button(format!("Ignorer « {pattern} »")).clicked() {
-                            out.ignore = Some(pattern);
+                            out.ignore = Some(pattern.clone());
                             ui.close();
                         }
                     }

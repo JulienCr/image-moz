@@ -1486,7 +1486,6 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
     }
 }
 
-/// A centered heading; returns true when its "Ouvrir" button was clicked.
 /// A centred line, with a button under it when `action` names one; true when it was pressed.
 fn message(ui: &mut egui::Ui, text: &str, action: Option<&str>) -> bool {
     let mut pressed = false;

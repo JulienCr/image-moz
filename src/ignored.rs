@@ -114,14 +114,17 @@ pub fn proposals(opened: Option<&str>, rel_dir: &str) -> Vec<String> {
         None => name.to_owned(),
     };
     let Some(last) = names.len().checked_sub(1).filter(|&last| last >= first_below) else { return Vec::new() };
-    let mut offered = vec![with_parent(last, names[last])];
+    // With how many `*` each pattern is meant to hold: a name's own would be read as more.
+    let mut offered = vec![(with_parent(last, names[last]), 0)];
     if let Some((at, family)) = (first_below..=last).rev().find_map(|at| Some((at, family(names[at])?))) {
         if at > 0 {
-            offered.push(with_parent(at, &family));
+            offered.push((with_parent(at, &family), 1));
         }
-        offered.push(family);
+        offered.push((family, 1));
     }
-    offered
+    // Stored patterns lose outer spaces, after which such a folder would no longer match.
+    let exact = |(p, stars): &(String, usize)| p.matches('*').count() == *stars && normalize(p).as_deref() == Some(p);
+    offered.into_iter().filter(exact).map(|(p, _)| p).collect()
 }
 
 #[cfg(test)]
@@ -203,6 +206,19 @@ mod tests {
         assert_eq!(offers("-x"), ["realp/-x"]);
         assert_eq!(offers("x-"), ["realp/x-"]);
         assert!(offers("").is_empty());
+    }
+
+    #[test]
+    fn a_name_that_a_pattern_cannot_say_exactly_is_not_offered() {
+        assert!(proposals(Some("realp"), "*").is_empty());
+        assert!(proposals(Some("realp"), "a*b").is_empty());
+        assert!(proposals(Some("realp"), "a*b-1").is_empty());
+        // The starred parent spoils the forms that carry it, not the family alone.
+        assert_eq!(proposals(Some("w"), "a*/chrome-1"), ["chrome-*"]);
+        assert!(proposals(Some("w"), "cache ").is_empty());
+        assert_eq!(proposals(None, " chrome-1"), Vec::<String>::new());
+        // The family form still matches a trailing space.
+        assert_eq!(proposals(Some("w"), "chrome-1 "), ["w/chrome-*", "chrome-*"]);
     }
 
     #[test]
