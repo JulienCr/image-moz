@@ -18,9 +18,8 @@ use windows::Win32::System::Com::{
 use windows::core::PCWSTR;
 
 use super::Codec;
-use crate::formats::DecodeError;
+use crate::formats::{DecodeError, MAX_PIXELS};
 
-const MAX_PIXELS: u64 = 1 << 28;
 const HEIF_EXTENSIONS: &str = "Extensions d'image HEIF (et Extensions vidéo HEVC)";
 const AVIF_EXTENSIONS: &str = "Extension vidéo AV1 (ou Extensions d'image AVIF)";
 
@@ -58,6 +57,10 @@ impl Drop for ComGuard {
     }
 }
 
+fn system_error(cause: impl std::fmt::Display) -> DecodeError {
+    DecodeError::SystemImage(format!("wic error: {cause}"))
+}
+
 fn with_frame<T>(
     path: &Path,
     codec: Codec,
@@ -84,7 +87,7 @@ fn with_frame<T>(
         if MISSING_CODEC_HRESULTS.contains(&(e.code().0 as u32)) {
             DecodeError::MissingCodec(codec.store_extension())
         } else {
-            DecodeError::SystemImage(e.to_string())
+            system_error(e)
         }
     })
 }
@@ -120,5 +123,5 @@ pub fn decode(path: &Path, codec: Codec) -> Result<RgbaImage, DecodeError> {
         unsafe { converter.CopyPixels(std::ptr::null(), w * 4, &mut raw)? };
         Ok((w, h, raw))
     })?;
-    RgbaImage::from_raw(w, h, raw).ok_or_else(|| DecodeError::SystemImage("bad pixel buffer".into()))
+    RgbaImage::from_raw(w, h, raw).ok_or_else(|| system_error("bad pixel buffer"))
 }
