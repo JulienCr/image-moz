@@ -1,5 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
@@ -193,10 +193,11 @@ pub fn scan(root: &Path, recursive: bool) -> io::Result<Vec<Entry>> {
 pub struct Library {
     root: PathBuf,
     recursive: bool,
-    /// Keyed by `Entry::path`, so that looking up a listed path needs no folding.
-    entries: HashMap<PathBuf, Entry>,
+    /// Keyed by `Entry::path` as text: looking up a listed path then needs no folding,
+    /// and hashing it is several times cheaper than hashing a `Path`, component by component.
+    entries: HashMap<OsString, Entry>,
     /// Folded path to `Entry::path`, for the other spellings.
-    spellings: HashMap<PathBuf, PathBuf>,
+    spellings: HashMap<PathBuf, OsString>,
 }
 
 impl Library {
@@ -214,20 +215,13 @@ impl Library {
 
     /// Adds `entry`, replacing any other spelling of the same file.
     fn insert(&mut self, entry: Entry) {
-        if let Some(old) = self.spellings.insert(entry.folded.clone(), entry.path.clone())
-            && old != entry.path
+        let listed = entry.path.as_os_str().to_owned();
+        if let Some(old) = self.spellings.insert(entry.folded.clone(), listed.clone())
+            && old != listed
         {
             self.entries.remove(&old);
         }
-        self.entries.insert(entry.path.clone(), entry);
-    }
-
-    /// The key `path` is listed under.
-    fn listed<'a>(&'a self, path: &'a Path) -> Option<&'a Path> {
-        if self.entries.contains_key(path) {
-            return Some(path);
-        }
-        self.spellings.get(&map_key(path)).map(PathBuf::as_path)
+        self.entries.insert(listed, entry);
     }
 
     /// Returns true when a new entry was added. `Rescan` is the caller's job.
@@ -271,14 +265,16 @@ impl Library {
     }
 
     pub fn get(&self, path: &Path) -> Option<&Entry> {
-        self.entries.get(self.listed(path)?)
+        self.entries
+            .get(path.as_os_str())
+            .or_else(|| self.entries.get(self.spellings.get(&map_key(path))?))
     }
 
     pub fn get_mut(&mut self, path: &Path) -> Option<&mut Entry> {
-        if let Some(exact) = self.spellings.get(&map_key(path)).filter(|_| !self.entries.contains_key(path)) {
-            return self.entries.get_mut(exact);
+        if !self.entries.contains_key(path.as_os_str()) {
+            return self.entries.get_mut(self.spellings.get(&map_key(path))?);
         }
-        self.entries.get_mut(path)
+        self.entries.get_mut(path.as_os_str())
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &Entry> {
