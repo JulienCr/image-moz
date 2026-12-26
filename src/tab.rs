@@ -157,6 +157,8 @@ pub struct Tab {
     pub scratchpad_name: Option<String>,
     /// Image to select once the scan lists it.
     pending_select: Option<PathBuf>,
+    /// Image selected that way, kept in view until the scan ends, and the order last scrolled to.
+    revealing: Option<(PathBuf, u64)>,
     watcher: Option<FolderWatcher>,
     change_tx: Sender<FsChange>,
     changes: Receiver<FsChange>,
@@ -213,6 +215,7 @@ impl Tab {
             scratchpads: None,
             scratchpad_name: None,
             pending_select: None,
+            revealing: None,
             watcher: None,
             change_tx,
             changes,
@@ -238,6 +241,7 @@ impl Tab {
         self.preview = None;
         self.hovered = None;
         self.pending_select = None;
+        self.revealing = None;
         self.deferred.clear();
         self.rescan_wanted = false;
         self.rescan_asked = false;
@@ -292,6 +296,7 @@ impl Tab {
     /// Selects `path` once the scan lists it; ignored when the folder is settled and lacks it.
     pub fn select_when_listed(&mut self, path: PathBuf) {
         self.gallery.clear_filter();
+        self.revealing = None;
         if self.scan.is_some() || self.library.get(&path).is_some() {
             self.pending_select = Some(path);
         }
@@ -487,17 +492,39 @@ impl Tab {
 
     /// Call after the gallery was laid out: selects and scrolls to the awaited image.
     pub fn resolve_pending_select(&mut self, ctx: &Context) {
+        self.keep_revealed(ctx);
         let Some(path) = &self.pending_select else { return };
         match self.position_of(path) {
             Some(id) => {
                 self.selection.click(id);
                 self.scroll_to = Some(id);
-                self.pending_select = None;
+                self.revealing = self.pending_select.take().map(|p| (p, self.gallery.order_version()));
                 ctx.request_repaint();
             }
             // Listed but not laid out: its section is collapsed.
             None if !self.gallery.is_stale() && self.library.get(path).is_some() => self.pending_select = None,
             None => {}
+        }
+    }
+
+    /// Scrolls back to the revealed image as results move it, until the scan ends or the user
+    /// clicks, scrolls, types or moves the selection.
+    fn keep_revealed(&mut self, ctx: &Context) {
+        let Some((path, scrolled)) = &self.revealing else { return };
+        let (id, version) = (self.position_of(path), self.gallery.order_version());
+        let held = id.is_some() && self.selection.focus() == id && self.selection.len() == 1;
+        let stepped_in = ctx.input(|i| {
+            let acts = |e: &egui::Event| matches!(e, egui::Event::MouseWheel { .. } | egui::Event::Key { pressed: true, .. });
+            i.pointer.any_pressed() || i.events.iter().any(acts)
+        });
+        if !held || stepped_in {
+            self.revealing = None;
+        } else if version != *scrolled {
+            self.scroll_to = id;
+            self.revealing = self.revealing.take().map(|(p, _)| (p, version));
+            ctx.request_repaint();
+        } else if !self.is_scanning() && !self.gallery.is_stale() {
+            self.revealing = None;
         }
     }
 
@@ -971,6 +998,161 @@ mod tests {
         drop(tx);
         tab.pump(&ctx, &mut thumbs);
         assert!(!tab.is_scanning() && !tab.scan_is_initial);
+    }
+
+    /// Frames of the tab's gallery as the app draws them, enough for a relayout and its scroll.
+    fn draw(ctx: &Context, thumbs: &mut Thumbs, tab: &mut Tab, first: Vec<egui::Event>) {
+        let mut events = first;
+        for _ in 0..60 {
+            let mut config = Config::default();
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                events: std::mem::take(&mut events),
+                ..Default::default()
+            };
+            let root = tab.root.clone();
+            let _ = ctx.run_ui(raw, |ui| {
+                let view = crate::ui::gallery::View {
+                    library: &tab.library,
+                    thumbs: &mut *thumbs,
+                    config: &mut config,
+                    sort: tab.sort,
+                    recursive: tab.recursive,
+                    flat: false,
+                    root: &root,
+                    selection: &tab.selection,
+                    scroll_to: tab.scroll_to.take(),
+                };
+                tab.gallery.show(ui, view);
+                tab.remap_selection(ui.ctx());
+                tab.resolve_pending_select(ui.ctx());
+            });
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// `count` files of `root` that need not exist, `age` seconds after the epoch.
+    fn listed(root: &Path, prefix: &str, count: usize, age: u64) -> Vec<Entry> {
+        let at = SystemTime::UNIX_EPOCH + Duration::from_secs(age);
+        (0..count).map(|i| Entry::new(root.join(format!("{prefix}{i:03}.png")), String::new(), at, 1)).collect()
+    }
+
+    fn headless(root: &Path) -> (Context, Thumbs) {
+        let ctx = Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let cache = crate::thumbs::DiskCache::open(root.join("cache")).unwrap();
+        let thumbs = Thumbs::with_cache(&ctx, cache);
+        (ctx, thumbs)
+    }
+
+    #[test]
+    fn the_image_asked_for_stays_in_view_while_batches_arrive_until_the_user_scrolls() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        let wanted = listed(&d[0], "wanted", 1, 10);
+        let path = wanted[0].path.clone();
+        tab.select_when_listed(path.clone());
+
+        tx.send(Scanned::Found(wanted)).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!(tab.selection.focus(), Some(0));
+
+        tx.send(Scanned::Found(listed(&d[0], "newer", 300, 20))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!(tab.selection.focus(), Some(300), "newer files sort first");
+        assert!(tab.gallery.is_on_screen(300));
+
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, 50.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: Default::default(),
+        };
+        draw(&ctx, &mut thumbs, &mut tab, vec![wheel]);
+        assert!(tab.revealing.is_none());
+        // Where the user's scrolling would have taken them.
+        tab.gallery.scroll_to_top();
+        tx.send(Scanned::Found(listed(&d[0], "newest", 300, 30))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!(tab.selection.focus(), Some(600), "the selection stays on its file");
+        assert!(!tab.gallery.is_on_screen(600), "and the view is the user's again");
+    }
+
+    #[test]
+    fn revealing_ends_with_the_scan_or_when_the_selection_moves() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        for moves in [false, true] {
+            let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+            let (tx, _) = hand_scan(&mut tab);
+            let found = listed(&d[0], "a", 3, 10);
+            tab.select_when_listed(found[1].path.clone());
+            tx.send(Scanned::Found(found)).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            assert!(tab.revealing.is_some());
+            if moves {
+                tab.selection.click(0);
+            } else {
+                tx.send(Scanned::Done(Ok(Vec::new()))).unwrap();
+                tab.pump(&ctx, &mut thumbs);
+            }
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            assert!(tab.revealing.is_none(), "moves: {moves}");
+        }
+    }
+
+    #[test]
+    fn a_first_scan_lists_its_batches_as_they_come_and_replays_deletions_at_the_end() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        let first = listed(&d[0], "a", 3, 10);
+        let gone = first[0].path.clone();
+
+        tx.send(Scanned::Found(first)).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert_eq!((tab.library.len(), tab.is_scanning()), (3, true));
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        tab.selection.click(1);
+        let held = tab.gallery.order()[1].clone();
+
+        tab.change_tx.send(FsChange::Remove(gone.clone())).unwrap();
+        tx.send(Scanned::Found(listed(&d[0], "b", 2, 20))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!(tab.library.len(), 5, "the deletion waits for the end");
+        assert_eq!(tab.selected_paths(), [held]);
+
+        tx.send(Scanned::Done(Ok(listed(&d[0], "c", 1, 30)))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert!(!tab.is_scanning() && tab.library.get(&gone).is_none());
+        assert_eq!((tab.library.len(), tab.unseen), (5, 0));
+        assert!(tab.library.iter().all(|e| e.arrived_at.is_none()), "a first scan has no new files");
+    }
+
+    #[test]
+    fn a_scan_stopped_half_way_adds_nothing_more() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, stop) = hand_scan(&mut tab);
+        tx.send(Scanned::Found(listed(&d[0], "a", 3, 10))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        assert_eq!(tab.library.len(), 3);
+
+        tab.reopen(&ctx, &mut thumbs, FolderSettings { recursive: true, ..FolderSettings::default() });
+        assert!(stop.load(Ordering::Relaxed), "the walk is told to stop");
+        assert!(tx.send(Scanned::Done(Ok(Vec::new()))).is_err(), "and nobody listens to it any more");
+        settle(&ctx, &mut thumbs, &mut tab);
+        assert!(tab.library.is_empty());
     }
 
     #[test]

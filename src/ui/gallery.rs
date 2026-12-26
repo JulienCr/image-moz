@@ -705,6 +705,13 @@ impl Gallery {
         self.id
     }
 
+    /// Whether tile `id` is within the last drawn viewport.
+    #[cfg(test)]
+    pub(crate) fn is_on_screen(&self, id: usize) -> bool {
+        let (top, bottom) = (self.scroll_y, self.scroll_y + self.viewport_h);
+        self.layout.tiles.iter().any(|t| t.id == id && t.rect.max.y > top && t.rect.min.y < bottom)
+    }
+
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
