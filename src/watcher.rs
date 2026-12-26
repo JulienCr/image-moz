@@ -9,8 +9,12 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::Sender;
 use notify::event::{CreateKind, RemoveKind, RenameMode};
 use notify::event::MetadataKind;
+#[cfg(target_os = "macos")]
+use notify::Watcher;
 use notify::{Event, EventKind, PollWatcher, RecommendedWatcher, RecursiveMode};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, NoCache, new_debouncer_opt};
+#[cfg(target_os = "macos")]
+use notify_debouncer_full::DebouncedEvent;
 
 use crate::formats::is_supported;
 use crate::library::FsChange;
@@ -76,7 +80,10 @@ impl Sink {
 /// Held only to keep the OS watcher or poll thread alive.
 #[allow(dead_code)]
 enum Backend {
+    #[cfg(not(target_os = "macos"))]
     Native(Debouncer<RecommendedWatcher, NoCache>),
+    #[cfg(target_os = "macos")]
+    Native(RecommendedWatcher),
     Poll(Debouncer<PollWatcher, NoCache>),
 }
 
@@ -137,20 +144,17 @@ impl FolderWatcher {
     ) -> notify::Result<FolderWatcher> {
         let sink = Arc::new(Sink { tx, wake, pending: Mutex::new(HashMap::new()) });
         let handler_sink = Arc::clone(&sink);
-        // NoCache: the default file-id cache walks and opens every file, blocking for seconds.
-        let handler = move |result: DebounceEventResult| handle_batch(&handler_sink, recursive, result);
         let mode = if recursive { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
         let backend = if needs_polling(root) {
             log::debug!("{} gets no OS notifications, polling every {POLL_INTERVAL:?}", root.display());
             let config = notify::Config::default().with_poll_interval(POLL_INTERVAL);
+            let handler = move |result: DebounceEventResult| handle_batch(&handler_sink, recursive, result);
+            // NoCache: the default file-id cache walks and opens every file, blocking for seconds.
             let mut debouncer = new_debouncer_opt::<_, PollWatcher, NoCache>(DEBOUNCE, None, handler, NoCache, config)?;
             debouncer.watch(root, mode)?;
             Backend::Poll(debouncer)
         } else {
-            let config = notify::Config::default();
-            let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(DEBOUNCE, None, handler, NoCache, config)?;
-            debouncer.watch(root, mode)?;
-            Backend::Native(debouncer)
+            watch_native(root, mode, handler_sink, recursive)?
         };
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -178,6 +182,35 @@ impl FolderWatcher {
     }
 }
 
+#[cfg(not(target_os = "macos"))]
+fn watch_native(root: &Path, mode: RecursiveMode, sink: Arc<Sink>, recursive: bool) -> notify::Result<Backend> {
+    let handler = move |result: DebounceEventResult| handle_batch(&sink, recursive, result);
+    let config = notify::Config::default();
+    let mut debouncer = new_debouncer_opt::<_, RecommendedWatcher, NoCache>(DEBOUNCE, None, handler, NoCache, config)?;
+    debouncer.watch(root, mode)?;
+    Ok(Backend::Native(debouncer))
+}
+
+/// Without the debouncer: FSEvents repeats a path's earlier flags, so a deletion arrives as
+/// create plus remove, a pair the debouncer cancels. `stabilize` still groups the writes.
+#[cfg(target_os = "macos")]
+fn watch_native(root: &Path, mode: RecursiveMode, sink: Arc<Sink>, recursive: bool) -> notify::Result<Backend> {
+    let real = fs::canonicalize(root).map_err(notify::Error::io)?;
+    let opened = root.to_path_buf();
+    let handler = move |result: notify::Result<Event>| {
+        let batch = result.map(|mut event| {
+            for path in &mut event.paths {
+                *path = rebase(path, &real, &opened);
+            }
+            vec![DebouncedEvent::new(event, Instant::now())]
+        });
+        handle_batch(&sink, recursive, batch.map_err(|error| vec![error]));
+    };
+    let mut watcher = notify::recommended_watcher(handler)?;
+    watcher.watch(root, mode)?;
+    Ok(Backend::Native(watcher))
+}
+
 impl Drop for FolderWatcher {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -191,6 +224,12 @@ impl Drop for FolderWatcher {
 fn root_toggled(root: &Path, present: &mut bool) -> bool {
     let now = root.is_dir();
     std::mem::replace(present, now) != now
+}
+
+/// `path` with the prefix `real` replaced by `root`, unchanged when it is elsewhere.
+#[cfg(target_os = "macos")]
+fn rebase(path: &Path, real: &Path, root: &Path) -> PathBuf {
+    path.strip_prefix(real).map_or_else(|_| path.to_path_buf(), |rest| root.join(rest))
 }
 
 fn handle_batch(sink: &Sink, recursive: bool, result: DebounceEventResult) {
@@ -307,7 +346,12 @@ fn removed(
 ) -> bool {
     pending.remove(path);
     if is_supported(path) {
-        sink.send(FsChange::Remove(path.to_path_buf()));
+        // FSEvents merges the create, rename and remove flags of one path.
+        if cfg!(target_os = "macos") && path.exists() {
+            touch(pending, path);
+        } else {
+            sink.send(FsChange::Remove(path.to_path_buf()));
+        }
         return false;
     }
     recursive && hint != Hint::File
@@ -374,7 +418,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn new_file_emits_upsert() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -384,7 +427,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn delete_emits_remove() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -396,7 +438,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn rename_emits_remove_then_upsert() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -410,7 +451,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn non_image_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -421,7 +461,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn slow_writer_emits_once_after_stable() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -441,7 +480,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn directory_create_and_remove_rescan_when_recursive() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), true);
@@ -478,7 +516,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_os = "macos", ignore = "fixed in the watcher task")]
     fn burst_of_200_files_all_reported_once() {
         let dir = tempfile::tempdir().unwrap();
         let (_w, rx) = start(dir.path(), false);
@@ -525,6 +562,94 @@ mod tests {
         ] {
             assert!(!is_wsl_path(Path::new(no)), "{no}");
         }
+    }
+
+    /// Every change until the watcher stays quiet for a second.
+    #[cfg(target_os = "macos")]
+    fn drain(rx: &Receiver<FsChange>) -> Vec<FsChange> {
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(1)).ok()).collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn rebase_swaps_the_real_prefix_only() {
+        let (real, root) = (Path::new("/private/tmp/x"), Path::new("/tmp/x"));
+        assert_eq!(rebase(Path::new("/private/tmp/x/a.png"), real, root), Path::new("/tmp/x/a.png"));
+        assert_eq!(rebase(Path::new("/other/a.png"), real, root), Path::new("/other/a.png"));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_folder_watched_through_a_symlink_reports_paths_below_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        let link = dir.path().join("link");
+        fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let (_w, rx) = start(&link, false);
+        write_png(&real.join("\u{e9}.png"), 1);
+        assert_eq!(next(&rx), FsChange::Upsert(link.join("\u{e9}.png")));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn deleting_a_file_older_than_the_watch_emits_remove() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        write_png(&p, 1);
+        std::thread::sleep(Duration::from_secs(1));
+        let (_w, rx) = start(dir.path(), false);
+        fs::remove_file(&p).unwrap();
+        assert_eq!(next(&rx), FsChange::Remove(p));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_replaced_or_rewritten_file_ends_with_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        write_png(&p, 1);
+        let (_w, rx) = start(dir.path(), false);
+        let tmp = dir.path().join("a.tmp");
+        write_png(&tmp, 2);
+        fs::rename(&tmp, &p).unwrap();
+        assert_eq!(drain(&rx).last(), Some(&FsChange::Upsert(p.clone())));
+        write_png(&p, 3);
+        assert_eq!(drain(&rx).last(), Some(&FsChange::Upsert(p)));
+    }
+
+    /// The disk holds a decomposed name; the deleting process spells it composed, in upper case.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn event_spellings_designate_the_scanned_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_w, rx) = start(dir.path(), false);
+        write_png(&dir.path().join("e\u{301}.png"), 1);
+        let mut library = crate::library::Library::new(dir.path().to_path_buf(), false);
+        library.replace_all(crate::library::scan(dir.path(), false).unwrap());
+        assert!(!library.apply(&next(&rx), Instant::now()), "added a second entry");
+        assert_eq!(library.len(), 1);
+        fs::remove_file(dir.path().join("\u{c9}.PNG")).unwrap();
+        library.apply(&next(&rx), Instant::now());
+        assert_eq!(library.len(), 0);
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn a_remove_flag_on_a_file_that_still_exists_is_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.png");
+        write_png(&p, 1);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let sink = Sink { tx, wake: Arc::new(|| {}), pending: Mutex::new(HashMap::new()) };
+        let event = Event::new(EventKind::Remove(RemoveKind::File)).add_path(p.clone());
+        apply_event(&sink, &mut sink.lock(), false, &event);
+        let deadline = Instant::now() + WAIT;
+        while rx.is_empty() && Instant::now() < deadline {
+            std::thread::sleep(TICK);
+            stabilize(&sink);
+        }
+        assert_eq!(rx.try_recv(), Ok(FsChange::Upsert(p)));
     }
 
     #[test]
