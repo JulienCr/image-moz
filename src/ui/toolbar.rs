@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use eframe::egui::{
-    Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Rect, Response,
-    RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Tooltip, Ui, UiBuilder, epaint::Shape, pos2,
-    text::LayoutJob, vec2,
+    Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout, Margin, Popup,
+    PopupCloseBehavior, Rect, Response, RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Tooltip, Ui,
+    UiBuilder, epaint::Shape, pos2, text::LayoutJob, vec2,
 };
 
 use super::theme::{self, Palette, icons};
@@ -45,6 +45,7 @@ struct Responsive {
 const SORT_WIDTH: f32 = 100.0;
 const SORT_COMPACT_WIDTH: f32 = 52.0;
 const BENTO_ICON_WIDTH: f32 = 52.0;
+const IGNORED_WIDTH: f32 = 340.0;
 /// Free space kept between the left groups and the slider/filter group.
 const GROUP_GAP: f32 = 16.0;
 
@@ -115,7 +116,7 @@ fn bento_width(r: &Responsive) -> f32 {
 }
 
 /// Width the left groups need with `r` applied, spacing included (measured within 15 px, over).
-fn left_group_width(ui: &Ui, r: &Responsive, bento: bool) -> f32 {
+fn left_group_width(ui: &Ui, r: &Responsive, bento: bool, ignored: &str) -> f32 {
     let label = |text| r.chip_labels.then_some(text);
     let open = if r.open_label {
         20.0 + text_width(ui, icons::FOLDER_OPEN, theme::icon_font(16.0)) + 6.0 + text_width(ui, "Ouvrir", medium())
@@ -125,10 +126,11 @@ fn left_group_width(ui: &Ui, r: &Responsive, bento: bool) -> f32 {
     let separator = if r.separators { 12.0 + 1.0 + 12.0 } else { 8.0 };
     let segmented = 4.0 + 3.0 * 32.0 + 2.0 * 2.0;
     let sort = if r.sort_label { SORT_WIDTH } else { SORT_COMPACT_WIDTH };
-    let gaps = (if bento { 12.0 } else { 11.0 }) - if r.separators { 0.0 } else { 4.0 };
+    let gaps = (if bento { 13.0 } else { 12.0 }) - if r.separators { 0.0 } else { 4.0 };
     open + CONTROL + 4.0 + separator
         + chip_width(ui, icons::TREE_STRUCTURE, 14.0, label("Récursif"))
         + chip_width(ui, icons::LIST, 14.0, label("À plat"))
+        + chip_width(ui, icons::MINUS, 14.0, r.chip_labels.then_some(ignored))
         + separator
         + segmented
         + 8.0
@@ -435,6 +437,48 @@ pub fn quick_row(ui: &mut Ui, filter: &mut Filter, counts: &QuickCounts, since: 
     }
 }
 
+fn ignored_label(count: usize) -> String {
+    if count == 0 { "Ignorés".to_owned() } else { format!("Ignorés {count}") }
+}
+
+/// The popup of ignored folders: one line per pattern and a field to add one; true when the list changed.
+fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
+    let p = theme::palette(ui.ctx());
+    ui.set_width(IGNORED_WIDTH);
+    let mut removed = None;
+    for (i, pattern) in config.ignored_folders.iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let x = Button { icon: icons::X, icon_size: 12.0, label: None, selected: false, filled: false };
+                if button(ui, x).on_hover_text("Retirer").clicked() {
+                    removed = Some(i);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(Label::new(RichText::new(pattern).color(p.text)).truncate());
+                });
+            });
+        });
+    }
+    let mut changed = removed.map(|i| config.ignored_folders.remove(i)).is_some();
+    let id = Id::new("ignored_draft");
+    let mut draft: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    let field = ui.add(
+        TextEdit::singleline(&mut draft)
+            .hint_text("Nom de dossier, ex. : chrome-* ou realp/chrome-*")
+            .desired_width(IGNORED_WIDTH - 8.0),
+    );
+    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        // A refused pattern stays in the field, to be corrected.
+        if config.add_ignored(&draft) {
+            draft.clear();
+            changed = true;
+        }
+        field.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, draft));
+    changed
+}
+
 /// `folder` holds the active tab's settings; its controls are disabled when no tab is open.
 pub fn show(
     ui: &mut Ui,
@@ -446,8 +490,9 @@ pub fn show(
     let mut events = ToolbarEvents::default();
     let p = theme::palette(ui.ctx());
     let bento = config.layout == LayoutKind::Bento;
+    let ignored = ignored_label(config.ignored_folders.len());
     let narrow = fit(responsive(ui.ctx().viewport_rect().width()), ui.available_width(), |r| {
-        left_group_width(ui, r, bento) + GROUP_GAP + right_group_width(r)
+        left_group_width(ui, r, bento, &ignored) + GROUP_GAP + right_group_width(r)
     });
     let full = ui.available_rect_before_wrap();
     let right_rect = Rect::from_min_max(pos2(full.right() - right_group_width(&narrow), full.top()), full.max);
@@ -507,6 +552,12 @@ pub fn show(
                 if button(ui, flat).on_hover_text("À plat : une seule liste, sans regroupement par dossier").clicked() {
                     folder.flat = !folder.flat;
                 }
+                let label = narrow.chip_labels.then_some(ignored.as_str());
+                let chip = Button { icon: icons::MINUS, icon_size: 14.0, label, selected: false, filled: false };
+                let response = button(ui, chip).on_hover_text("Dossiers ignorés");
+                Popup::menu(&response).close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    events.config_changed |= ignored_list(ui, config);
+                });
             });
         });
         separator(ui, p, narrow.separators);
@@ -571,6 +622,31 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_in_the_ignored_popup_adds_the_typed_pattern() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        let mut frame = |events: Vec<eframe::egui::Event>| {
+            let mut changed = false;
+            let raw = eframe::egui::RawInput { events, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| changed = ignored_list(ui, &mut config));
+            (changed, config.ignored_folders.clone())
+        };
+        let key = |key| eframe::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        frame(Vec::new());
+        // The only text field of the popup takes the focus on Tab.
+        frame(vec![key(Key::Tab)]);
+        frame(vec![eframe::egui::Event::Text("chrome-*".to_owned())]);
+        assert_eq!(frame(vec![key(Key::Enter)]), (true, vec!["chrome-*".to_owned()]));
+    }
 
     #[test]
     fn slider_value_and_knob_position_round_trip() {

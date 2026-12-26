@@ -651,6 +651,7 @@ impl ImageMozApp {
     /// Collects scan results and watcher events of every tab of every window, then thumbnail results.
     fn pump(&mut self, ctx: &Context) {
         for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            tab.set_ignored(ctx, &mut self.thumbs, &self.config.ignored_folders);
             tab.pump(ctx, &mut self.thumbs);
         }
         let mut owners: Vec<_> = self
@@ -1362,6 +1363,12 @@ impl ImageMozApp {
         if out.config_changed {
             self.config_dirty = true;
         }
+        if let Some(pattern) = out.ignore
+            && self.config.add_ignored(&pattern)
+        {
+            self.config_dirty = true;
+            ui.ctx().request_repaint();
+        }
     }
 }
 
@@ -1675,6 +1682,8 @@ impl ImageMozApp {
 
         if events.config_changed || pads_events.settings_changed {
             self.touch_config();
+            // A new ignore list reaches the tabs at the start of the next frame.
+            ctx.request_repaint();
         }
         if pads_events.refresh || pads_events.sources_changed || (self.focus_regained.remove(&id) && on_scratchpads) {
             self.scan_scratchpads(&ctx, id);
