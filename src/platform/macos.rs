@@ -1,6 +1,15 @@
-//! Clipboard, drag out, shell and window helpers on macOS: nothing is wired up yet.
+//! Window, cursor and screen helpers on macOS; clipboard, drag out and shell are not wired up yet.
+//!
+//! The desktop unit is the point, origin at the top left of the primary screen, y down.
+//! A window handle is its `windowNumber`: a stale one matches nothing.
 
 use std::path::{Path, PathBuf};
+
+use dispatch2::DispatchQueue;
+use objc2::MainThreadMarker;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSApplication, NSEvent, NSScreen, NSWindow};
+use objc2_foundation::{NSPoint, NSRect};
 
 use crate::geometry::PxRect;
 
@@ -49,36 +58,142 @@ pub fn open_default(_path: &Path) {}
 
 pub fn reveal_in_file_manager(_path: &Path) {}
 
-pub fn raise_window(_hwnd: isize) {}
+/// An AppKit rectangle (origin bottom left of the primary screen, y up) in desktop space.
+pub fn flip(rect: NSRect, primary_height: f64) -> PxRect {
+    let unit = |v: f64| v.round() as i32;
+    PxRect {
+        left: unit(rect.origin.x),
+        top: unit(primary_height - rect.origin.y - rect.size.height),
+        right: unit(rect.origin.x + rect.size.width),
+        bottom: unit(primary_height - rect.origin.y),
+    }
+}
 
-pub fn raise_any_own_window() {}
+/// What AppKit's y axis is flipped against: the height of the primary screen, first of the list.
+fn primary_height(mtm: MainThreadMarker) -> Option<f64> {
+    Some(NSScreen::screens(mtm).firstObject()?.frame().size.height)
+}
 
+fn bring_forward(app: &NSApplication, window: &NSWindow) {
+    if window.isMiniaturized() {
+        window.deminiaturize(None);
+    }
+    window.makeKeyAndOrderFront(None);
+    app.activate();
+}
+
+/// Restores and raises a window; safe from any thread.
+pub fn raise_window(hwnd: isize) {
+    let Some(mtm) = MainThreadMarker::new() else {
+        DispatchQueue::main().exec_async(move || raise_window(hwnd));
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(window) = app.windowWithWindowNumber(hwnd) {
+        bring_forward(&app, &window);
+    }
+}
+
+/// Raises the front window of this process; for when no window has been identified yet.
+pub fn raise_any_own_window() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    if let Some(window) = app.orderedWindows().firstObject() {
+        bring_forward(&app, &window);
+    }
+}
+
+/// The window of this process that has the keyboard focus, if any.
 pub fn foreground_own_window() -> Option<isize> {
-    None
+    let mtm = MainThreadMarker::new()?;
+    NSApplication::sharedApplication(mtm).keyWindow().map(|window| window.windowNumber())
 }
 
-pub fn find_own_window(_rect: PxRect, _taken: &[isize]) -> Option<isize> {
-    None
+/// A visible window of this process, other than `taken`, whose outer rectangle is `rect` (within 2 points).
+pub fn find_own_window(rect: PxRect, taken: &[isize]) -> Option<isize> {
+    let mtm = MainThreadMarker::new()?;
+    let height = primary_height(mtm)?;
+    let close = |window: &Retained<NSWindow>| {
+        let r = flip(window.frame(), height);
+        [r.left - rect.left, r.top - rect.top, r.right - rect.right, r.bottom - rect.bottom]
+            .iter()
+            .all(|d| d.abs() <= 2)
+    };
+    NSApplication::sharedApplication(mtm)
+        .windows()
+        .iter()
+        .filter(|window| window.isVisible() && !taken.contains(&window.windowNumber()))
+        .find(close)
+        .map(|window| window.windowNumber())
 }
 
-pub fn top_level_window_at(_x: i32, _y: i32) -> Option<isize> {
-    None
+/// The window under a desktop point, of any process.
+pub fn top_level_window_at(x: i32, y: i32) -> Option<isize> {
+    let mtm = MainThreadMarker::new()?;
+    let point = NSPoint::new(f64::from(x), primary_height(mtm)? - f64::from(y));
+    let number = NSWindow::windowNumberAtPoint_belowWindowWithWindowNumber(point, 0, mtm);
+    (number > 0).then_some(number)
 }
 
+/// Cursor position in desktop points.
 pub fn cursor_pos() -> Option<(i32, i32)> {
-    None
+    let mtm = MainThreadMarker::new()?;
+    let height = primary_height(mtm)?;
+    let at = NSEvent::mouseLocation();
+    Some((at.x.round() as i32, (height - at.y).round() as i32))
 }
 
+/// Whether the main mouse button is held, whichever window has the capture.
 pub fn primary_button_down() -> bool {
-    false
+    MainThreadMarker::new().is_some() && NSEvent::pressedMouseButtons() & 1 != 0
 }
+
+/// Whether hidden windows are kept alive by hand, see `ImageMozApp::keep_hidden_windows`.
+pub const KEEPS_HIDDEN_WINDOWS: bool = true;
 
 pub fn enable_dpi_awareness() {}
 
+/// Desktop units per egui point: winit already converts to points, the desktop unit here.
+pub fn desktop_scale(_pixels_per_point: f32) -> f32 {
+    1.0
+}
+
+/// Desktop units per egui point a freshly created window starts with.
 pub fn system_scale() -> f32 {
     1.0
 }
 
+/// Visible frames of the screens (menu bar and Dock excluded), the primary one first.
 pub fn monitor_work_areas() -> Vec<PxRect> {
-    Vec::new()
+    let Some(mtm) = MainThreadMarker::new() else { return Vec::new() };
+    let Some(height) = primary_height(mtm) else { return Vec::new() };
+    NSScreen::screens(mtm).iter().map(|screen| flip(screen.visibleFrame(), height)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use objc2_foundation::{NSPoint, NSRect, NSSize};
+
+    use super::*;
+
+    #[test]
+    fn appkit_rectangles_are_flipped_from_the_primary_screen() {
+        let rect = NSRect::new(NSPoint::new(100.0, 50.0), NSSize::new(300.0, 200.0));
+        assert_eq!(flip(rect, 900.0), PxRect { left: 100, top: 650, right: 400, bottom: 850 });
+        // A screen above the primary one has negative coordinates once flipped.
+        let above = NSRect::new(NSPoint::new(0.0, 900.0), NSSize::new(1000.0, 500.0));
+        assert_eq!(flip(above, 900.0), PxRect { left: 0, top: -500, right: 1000, bottom: 0 });
+    }
+
+    #[test]
+    fn off_the_main_thread_everything_is_empty() {
+        assert_eq!(cursor_pos(), None);
+        assert!(monitor_work_areas().is_empty());
+        assert_eq!(foreground_own_window(), None);
+    }
+
+    #[test]
+    fn the_desktop_unit_is_the_point() {
+        assert_eq!(super::super::desktop_scale(2.0), 1.0);
+    }
 }

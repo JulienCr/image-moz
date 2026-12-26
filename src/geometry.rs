@@ -1,4 +1,6 @@
-//! Pure geometry for tab drags and window placement; no widgets and no Win32, so it is testable.
+//! Pure geometry for tab drags and window placement; no widgets and no OS calls, so it is testable.
+//!
+//! Screen coordinates are in desktop units: physical pixels on Windows, points on macOS.
 
 use eframe::egui::{Pos2, Rect, pos2};
 
@@ -19,7 +21,7 @@ pub fn reorder_target(from: usize, insertion: usize) -> usize {
     if insertion > from { insertion - 1 } else { insertion }
 }
 
-/// Maps a screen-space cursor in physical pixels to a window's own point space.
+/// Maps a screen-space cursor in desktop units to a window's own point space.
 pub fn to_local(cursor_px: Pos2, inner_origin_px: Pos2, scale: f32) -> Pos2 {
     pos2((cursor_px.x - inner_origin_px.x) / scale, (cursor_px.y - inner_origin_px.y) / scale)
 }
@@ -29,9 +31,9 @@ pub fn to_local(cursor_px: Pos2, inner_origin_px: Pos2, scale: f32) -> Pos2 {
 pub struct BarGeometry {
     pub bar: Rect,
     pub tabs: Vec<Rect>,
-    /// Top-left of the window's drawing area, in screen pixels.
+    /// Top-left of the window's drawing area, in desktop units.
     pub origin_px: Pos2,
-    /// Physical pixels per point of that window; it differs between monitors.
+    /// Desktop units per point of that window; on Windows it differs between monitors.
     pub scale: f32,
 }
 
@@ -56,7 +58,7 @@ pub fn drop_target<K: Copy>(
     bars.iter().filter(|(key, _)| allowed(*key)).find_map(|(key, bar)| Some((*key, bar.drop_index(cursor_px)?)))
 }
 
-/// A monitor work area in physical pixels.
+/// A screen rectangle, such as a monitor's work area, in desktop units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PxRect {
     pub left: i32,

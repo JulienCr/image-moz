@@ -223,9 +223,9 @@ pub struct ImageMozApp {
     /// What was dragged out last, and when that drag ended.
     dragged_out: Option<(Vec<PathBuf>, Instant)>,
     icon: Option<Arc<IconData>>,
-    /// Pixels per point a new window starts with, used to turn stored pixels into points.
+    /// Desktop units per point a new window starts with, used to turn stored bounds into points.
     scale: f32,
-    /// Pixels per point of the root window, for placing it after another window replaced it.
+    /// Desktop units per point of the root window, for placing it after another window replaced it.
     root_scale: f32,
     /// Windows whose title bar close button was pressed this frame.
     closing: Vec<WindowId>,
@@ -634,10 +634,10 @@ impl ImageMozApp {
     }
 
     /// Reads what the viewport reports about its window. Returns where the drawing area sits on screen,
-    /// in physical pixels, and the pixels per point; `None` while minimized.
+    /// in desktop units, and those per point; `None` while minimized.
     fn observe_window(&mut self, ctx: &Context, id: WindowId) -> Option<(Pos2, f32)> {
         let info = ctx.input(|i| i.viewport().clone());
-        let scale = ctx.pixels_per_point();
+        let scale = platform::desktop_scale(ctx.pixels_per_point());
         if id == ROOT {
             self.root_scale = scale;
         }
@@ -1677,7 +1677,7 @@ impl ImageMozApp {
         self.paint_drag_ghost(&ctx, screen);
     }
 
-    /// Debug log of where each tab sits on screen (physical pixels), whenever it changes.
+    /// Debug log of where each tab sits on screen (desktop units), whenever it changes.
     /// The end-to-end suite reads it because secondary windows are not reachable through UI Automation.
     fn log_tab_layout(&mut self, id: WindowId) {
         if !log::log_enabled!(log::Level::Debug) {
@@ -1706,6 +1706,24 @@ impl ImageMozApp {
         }
     }
 
+    /// eframe skips `ui` when no window is visible, then closes every window that pass did not show,
+    /// so they are shown from `logic`. A window not yet created panics there: it needs `ui` to run.
+    fn keep_hidden_windows(&mut self, ctx: &Context) {
+        let unseen = ctx.input(|i| i.raw.viewports.values().all(|v| v.visible() == Some(false)));
+        if !platform::KEEPS_HIDDEN_WINDOWS || !unseen {
+            return;
+        }
+        for id in self.windows.ids().into_iter().filter(|id| *id != ROOT) {
+            if ctx.input(|i| i.raw.viewports.contains_key(&viewport_id(id))) {
+                self.show_secondary(ctx, id);
+            } else if let Some(hwnd) = self.windows.get(ROOT).and_then(|w| w.hwnd) {
+                platform::raise_window(hwnd);
+            } else {
+                platform::raise_any_own_window();
+            }
+        }
+    }
+
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
         let Some(window) = self.windows.get(id) else { return };
         let title = match &window.viewer {
@@ -1721,6 +1739,8 @@ impl eframe::App for ImageMozApp {
     /// Runs even when no window is drawn (minimized, other desktop): an open request must bring it back.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.handle_forwarded(ctx);
+        // After the forwarded paths, which may have added a window.
+        self.keep_hidden_windows(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -404,6 +404,14 @@ pub fn enable_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Off: Windows behaves as eframe does, see `ImageMozApp::keep_hidden_windows`.
+pub const KEEPS_HIDDEN_WINDOWS: bool = false;
+
+/// Desktop units (physical pixels) per egui point.
+pub fn desktop_scale(pixels_per_point: f32) -> f32 {
+    pixels_per_point
+}
+
 /// Pixels per point a freshly created window starts with.
 pub fn system_scale() -> f32 {
     (unsafe { GetDpiForSystem() }.max(96)) as f32 / 96.0

@@ -1917,6 +1917,7 @@ dependencies = [
  "chrono",
  "crossbeam-channel",
  "directories",
+ "dispatch2",
  "eframe",
  "env_logger",
  "exr",
