@@ -49,5 +49,22 @@ jobs:
       # No `-D warnings`: the runner's Rust is not pinned, so new lints would break CI.
       - run: cargo clippy --locked --all-targets
 
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  clippy-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      # No `-D warnings`, as on Windows.
+      - run: cargo clippy --locked --all-targets
+
   installer:
     uses: ./.github/workflows/installer.yml
