@@ -62,13 +62,10 @@ define_class!(
     impl Opener {
         #[unsafe(method(openDocuments:reply:))]
         fn open_documents(&self, event: &NSAppleEventDescriptor, _reply: &NSAppleEventDescriptor) {
-            let list: Option<Retained<NSAppleEventDescriptor>> =
+            let direct: Option<Retained<NSAppleEventDescriptor>> =
                 unsafe { msg_send![event, paramDescriptorForKeyword: DIRECT_OBJECT] };
-            let Some(list) = list else { return };
-            let urls: Vec<_> = (1..=list.numberOfItems())
-                .filter_map(|i| list.descriptorAtIndex(i)?.fileURLValue())
-                .collect();
-            self.deliver(&NSArray::from_retained_slice(&urls));
+            let Some(direct) = direct else { return };
+            self.deliver(&descriptor_urls(&direct));
         }
 
         #[unsafe(method(openFolder:userData:error:))]
@@ -102,6 +99,15 @@ impl Opener {
             wake();
         }
     }
+}
+
+/// The URLs an event parameter names: a list of them, or a single one that is not a list.
+fn descriptor_urls(direct: &NSAppleEventDescriptor) -> Retained<NSArray<NSURL>> {
+    let urls: Vec<_> = match direct.numberOfItems() {
+        0 => direct.fileURLValue().into_iter().collect(),
+        count => (1..=count).filter_map(|i| direct.descriptorAtIndex(i)?.fileURLValue()).collect(),
+    };
+    NSArray::from_retained_slice(&urls)
 }
 
 /// The paths of the file URLs among `urls`; other schemes are dropped.
@@ -174,6 +180,18 @@ mod tests {
         let paths = file_paths(&NSArray::from_retained_slice(&urls));
         assert_eq!(paths.len(), 1);
         assert_eq!(paths[0].file_name().unwrap(), "a.png");
+    }
+
+    #[test]
+    fn an_odoc_parameter_is_one_url_or_a_list_of_them() {
+        let one = NSAppleEventDescriptor::descriptorWithFileURL(&file_url("/tmp/a"));
+        assert_eq!(file_paths(&descriptor_urls(&one)), [PathBuf::from("/tmp/a")]);
+
+        let list = NSAppleEventDescriptor::listDescriptor();
+        assert!(file_paths(&descriptor_urls(&list)).is_empty());
+        list.insertDescriptor_atIndex(&one, 0);
+        list.insertDescriptor_atIndex(&NSAppleEventDescriptor::descriptorWithFileURL(&file_url("/tmp/b")), 0);
+        assert_eq!(file_paths(&descriptor_urls(&list)), [PathBuf::from("/tmp/a"), PathBuf::from("/tmp/b")]);
     }
 
     #[test]
