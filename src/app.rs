@@ -1323,14 +1323,20 @@ impl ImageMozApp {
                 FolderIssue::Missing => "Dossier introuvable",
                 FolderIssue::Unreadable => "Dossier inaccessible",
             };
-            self.open_requested |= message(ui, &format!("{what} : {}", tab.root.display()), true);
+            self.open_requested |= message(ui, &format!("{what} : {}", tab.root.display()), Some("Ouvrir"));
             return;
         }
         if tab.library.is_empty() {
             tab.selection.clear();
             tab.order_snapshot.1.clear();
-            let text = if tab.is_scanning() { "Chargement…" } else { "Aucune image dans ce dossier" };
-            message(ui, text, false);
+            if tab.is_scanning() {
+                message(ui, "Chargement…", None);
+            } else if !tab.recursive || self.config.ignored_folders.is_empty() {
+                message(ui, "Aucune image dans ce dossier", None);
+            } else if message(ui, "Aucune image en dehors des dossiers ignorés", Some("Voir les dossiers ignorés")) {
+                toolbar::open_ignored(ui.ctx());
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let view = gallery::View {
@@ -1481,17 +1487,18 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
 }
 
 /// A centered heading; returns true when its "Ouvrir" button was clicked.
-fn message(ui: &mut egui::Ui, text: &str, with_open: bool) -> bool {
-    let mut open = false;
+/// A centred line, with a button under it when `action` names one; true when it was pressed.
+fn message(ui: &mut egui::Ui, text: &str, action: Option<&str>) -> bool {
+    let mut pressed = false;
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() / 3.0).max(0.0));
         ui.heading(text);
-        if with_open {
+        if let Some(action) = action {
             ui.add_space(12.0);
-            open = ui.button("Ouvrir").clicked();
+            pressed = ui.button(action).clicked();
         }
     });
-    open
+    pressed
 }
 
 impl ImageMozApp {
