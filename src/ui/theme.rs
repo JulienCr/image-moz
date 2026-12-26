@@ -259,7 +259,18 @@ pub fn sync_native(ctx: &Context, viewport: egui::ViewportId, choice: ThemeChoic
     ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::SetTheme(choice.native()));
 }
 
-/// Inter (400/500/600), JetBrains Mono, Phosphor, then Segoe UI Symbol for the arrows the others lack.
+#[cfg(target_os = "macos")]
+fn symbol_font() -> std::path::PathBuf {
+    "/System/Library/Fonts/Apple Symbols.ttf".into()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn symbol_font() -> std::path::PathBuf {
+    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
+    std::path::PathBuf::from(windir).join("Fonts").join("seguisym.ttf")
+}
+
+/// Inter (400/500/600), JetBrains Mono, Phosphor, then a system symbol font for what the others lack.
 pub fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
     let embedded: [(&str, &'static [u8]); 5] = [
@@ -272,8 +283,7 @@ pub fn install_fonts(ctx: &Context) {
     for (name, bytes) in embedded {
         fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(bytes)));
     }
-    let windir = std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into());
-    let symbols = std::path::PathBuf::from(windir).join("Fonts").join("seguisym.ttf");
+    let symbols = symbol_font();
     match std::fs::read(&symbols) {
         Ok(bytes) => {
             fonts.font_data.insert("symbols".into(), Arc::new(FontData::from_owned(bytes)));

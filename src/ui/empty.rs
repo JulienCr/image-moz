@@ -5,6 +5,7 @@ use eframe::egui::{
     vec2,
 };
 
+use crate::shortcuts;
 use super::theme::{self, icons};
 
 const LOGO_SIZE: f32 = 56.0;
@@ -28,12 +29,12 @@ pub fn show(ui: &mut Ui) -> bool {
         accent_text,
     );
     let shortcut = ui.painter().layout_no_wrap(
-        "Ctrl+T".to_owned(),
+        shortcuts::NEW_TAB.to_owned(),
         FontId::new(12.0, FontFamily::Monospace),
         accent_text.gamma_multiply(0.7),
     );
     let hint = ui.painter().layout_no_wrap(
-        "ou clic droit sur un dossier dans l'Explorateur › Ouvrir dans Image Moz".to_owned(),
+        shortcuts::OPEN_HINT.to_owned(),
         FontId::proportional(12.5),
         p.text_weak,
     );

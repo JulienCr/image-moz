@@ -11,6 +11,7 @@ use eframe::egui::{
 use super::media_bar;
 use super::preview_view::{Info, NOTCH_FACTOR, Nav};
 use super::theme::{self, icons};
+use crate::shortcuts;
 use crate::model::UpAxis;
 use crate::preview::{MediaMode, PreviewState};
 
@@ -45,8 +46,8 @@ const IMAGE_HELP: &[(&str, &str)] = &[
     ("Espace", "fermer"),
 ];
 const MODEL_HELP: &[(&str, &str)] = &[
-    ("Clic milieu", "orbite"),
-    ("Maj + clic milieu", "déplacer"),
+    (shortcuts::ORBIT_GESTURE, "orbite"),
+    (shortcuts::PAN_GESTURE, "déplacer"),
     ("Molette", "rapprocher"),
     ("U", "Y/Z-up"),
     ("← →", "modèle suivant"),

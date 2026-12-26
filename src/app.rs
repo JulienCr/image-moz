@@ -22,6 +22,7 @@ use crate::model::offscreen::build_renderer;
 use crate::platform::{self, DragEnd};
 use crate::preview::{self, PreviewState};
 use crate::scratchpads::{self, CACHE_FILE, ScanRequest};
+use crate::shortcuts::{self, fresh_press};
 use crate::tab::{FolderIssue, OpenTarget, SCRATCHPADS_ROOT, Tab, WindowState, absolute, wake};
 use crate::ui::gallery::{self, Thumbs};
 use crate::ui::empty;
@@ -112,24 +113,15 @@ enum TabShortcut {
     Cycle(isize),
 }
 
-/// A key press that is not an OS auto-repeat.
-fn fresh_press(input: &egui::InputState, key: Key) -> bool {
-    input
-        .events
-        .iter()
-        .any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key))
-}
-
 /// What a key press asks of a preview, in a window or detached.
 ///
 /// `media` is true while a video or sound is playing: it takes `Espace`, `Maj` + arrows and `M`.
 fn preview_action(i: &mut egui::InputState, media: bool, detachable: bool) -> Option<PreviewAction> {
+    if detachable && shortcuts::take_detach(i) {
+        return Some(PreviewAction::Detach);
+    }
     let m = i.modifiers;
     if m.command {
-        let fresh_space = fresh_press(i, Key::Space);
-        if detachable && !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
-            return Some(PreviewAction::Detach);
-        }
         // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
         let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
         if m.shift || !copy {
@@ -192,10 +184,11 @@ fn apply_to_preview(preview: &mut PreviewState, action: PreviewAction) {
 fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
     let cmd = Modifiers::COMMAND;
     let (fresh_t, fresh_w, fresh_s) = (fresh_press(i, Key::T), fresh_press(i, Key::W), fresh_press(i, Key::S));
+    let switch = shortcuts::TAB_SWITCH;
     // consume_key ignores an extra Shift, so the Shift variant has to be tried first.
-    if i.consume_key(cmd | Modifiers::SHIFT, Key::Tab) {
+    if i.consume_key(switch | Modifiers::SHIFT, Key::Tab) {
         Some(TabShortcut::Cycle(-1))
-    } else if i.consume_key(cmd, Key::Tab) {
+    } else if i.consume_key(switch, Key::Tab) {
         Some(TabShortcut::Cycle(1))
     } else if i.consume_key(cmd | Modifiers::SHIFT, Key::S) && fresh_s {
         Some(TabShortcut::Scratchpads)
@@ -206,6 +199,30 @@ fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
     } else {
         None
     }
+}
+
+/// Trackpad travel, in points, that resizes the thumbnails by one step.
+const POINTS_PER_ZOOM_STEP: f32 = 40.0;
+
+/// Thumbnail size steps asked by this frame's `Cmd` or `Ctrl` wheel events; `rest` keeps a part step.
+fn zoom_steps(events: &[egui::Event], rest: &mut f32) -> i32 {
+    let mut steps = 0;
+    // Raw events, not zoom_delta(): egui smooths the wheel over several frames.
+    for event in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event
+            && modifiers.command
+            && delta.y != 0.0
+        {
+            if *unit == egui::MouseWheelUnit::Point {
+                *rest += delta.y / POINTS_PER_ZOOM_STEP;
+                steps += rest.trunc() as i32;
+                *rest -= rest.trunc();
+            } else {
+                steps += delta.y.signum() as i32;
+            }
+        }
+    }
+    steps
 }
 
 /// What a pass does with a secondary window.
@@ -262,6 +279,8 @@ pub struct ImageMozApp {
     root_window: Option<isize>,
     /// The root was asked back to open a window, and has not returned yet.
     root_restore_asked: bool,
+    /// Trackpad travel not yet worth a thumbnail size step.
+    zoom_rest: f32,
     /// Window to bring forward after a restore, while the OS hands the focus to the last one created.
     restore_focus: Option<(WindowId, Instant)>,
     restore_raised: bool,
@@ -449,6 +468,7 @@ impl ImageMozApp {
             root_restore_asked: false,
             restore_focus: restore_focus.map(|id| (id, Instant::now())),
             restore_raised: false,
+            zoom_rest: 0.0,
             render_state,
             model_renderer,
         };
@@ -893,6 +913,7 @@ impl ImageMozApp {
             None => {}
         }
 
+        ctx.input_mut(shortcuts::drop_detach_text);
         let typing = ctx.egui_wants_keyboard_input();
         let browsing = self.windows.state(self.cur).active_tab().is_some_and(|t| t.preview.is_none());
         let (layout, rescan, zoom) = ctx.input(|i| {
@@ -917,17 +938,10 @@ impl ImageMozApp {
                     zoom -= 1;
                 }
             }
-            // Raw events, not zoom_delta(): egui smooths the wheel over several frames.
-            for event in &i.events {
-                if let egui::Event::MouseWheel { delta, modifiers, .. } = event
-                    && browsing
-                    && modifiers.command
-                    && delta.y != 0.0
-                {
-                    zoom += delta.y.signum() as i32;
-                }
+            if browsing {
+                zoom += zoom_steps(&i.events, &mut self.zoom_rest);
             }
-            (layout, i.key_pressed(Key::F5), zoom)
+            (layout, shortcuts::rescan_pressed(i), zoom)
         });
         if let Some(kind) = layout
             && kind != self.config.layout
@@ -962,12 +976,11 @@ impl ImageMozApp {
             return;
         }
         let action = ctx.input_mut(|i| {
+            if shortcuts::take_detach(i) {
+                return Some(KeyAction::OpenWindow);
+            }
             let m = i.modifiers;
             if m.command {
-                let fresh_space = fresh_press(i, Key::Space);
-                if !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
-                    return Some(KeyAction::OpenWindow);
-                }
                 // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
                 let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
                 if m.shift || !copy {
@@ -975,7 +988,8 @@ impl ImageMozApp {
                 }
                 return Some(if m.alt { KeyAction::CopyPaths } else { KeyAction::CopyFiles });
             }
-            if m.alt {
+            // `Ctrl` alone is not the command key on a Mac.
+            if m.alt || m.ctrl {
                 return None;
             }
             for (key, dir) in [
@@ -1852,7 +1866,6 @@ mod tests {
         assert_eq!(fresh_space_per_pass(3), [true, false, false]);
     }
 
-    /// What the shortcut parser makes of one key press with Ctrl (and optionally Shift) held.
     fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
     }
@@ -1895,11 +1908,28 @@ mod tests {
 
     #[test]
     fn only_a_window_preview_detaches_with_ctrl_space() {
-        let ctrl = Modifiers::COMMAND;
+        let (cmd, ctrl) = (platform_cmd(), platform_ctrl());
+        let detach = if cfg!(target_os = "macos") { Modifiers::ALT } else { ctrl };
         for media in [false, true] {
-            assert_eq!(action_for(Key::Space, ctrl, media, true), Some(PreviewAction::Detach));
-            assert_eq!(action_for(Key::Space, ctrl, media, false), None);
+            assert_eq!(action_for(Key::Space, detach, media, true), Some(PreviewAction::Detach));
+            assert_eq!(action_for(Key::Space, detach, media, false), None);
+            assert_eq!(action_for(Key::Space, detach | Modifiers::SHIFT, media, true), None);
+            if cfg!(target_os = "macos") {
+                for taken in [cmd, ctrl, cmd | Modifiers::ALT] {
+                    assert_eq!(action_for(Key::Space, taken, media, true), None, "{taken:?}");
+                }
+            }
         }
+    }
+
+    /// What egui-winit reports for the Ctrl key and for the Windows or Cmd one.
+    fn platform_ctrl() -> Modifiers {
+        let command = !cfg!(target_os = "macos");
+        Modifiers { ctrl: true, command, ..Modifiers::NONE }
+    }
+
+    fn platform_cmd() -> Modifiers {
+        if cfg!(target_os = "macos") { Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE } } else { platform_ctrl() }
     }
 
     #[test]
@@ -1942,12 +1972,7 @@ mod tests {
         assert!(!info.meta.contains("1024") && !info.meta.contains('×'), "{}", info.meta);
     }
 
-    fn shortcut_for(key: Key, shift: bool, plain: bool) -> Option<TabShortcut> {
-        let modifiers = if plain {
-            Modifiers::NONE
-        } else {
-            Modifiers { ctrl: true, command: true, shift, ..Modifiers::NONE }
-        };
+    fn shortcut_with(key: Key, modifiers: Modifiers) -> Option<TabShortcut> {
         let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
         let raw = egui::RawInput { events: vec![event], modifiers, ..Default::default() };
         let mut found = None;
@@ -1957,16 +1982,42 @@ mod tests {
 
     #[test]
     fn tab_shortcuts_need_ctrl_and_tell_shift_apart() {
-        assert_eq!(shortcut_for(Key::Tab, false, false), Some(TabShortcut::Cycle(1)));
-        assert_eq!(shortcut_for(Key::Tab, true, false), Some(TabShortcut::Cycle(-1)));
-        assert_eq!(shortcut_for(Key::T, false, false), Some(TabShortcut::New));
-        assert_eq!(shortcut_for(Key::W, false, false), Some(TabShortcut::CloseActive));
-        assert_eq!(shortcut_for(Key::S, true, false), Some(TabShortcut::Scratchpads));
-        assert_eq!(shortcut_for(Key::S, false, false), None);
+        let (cmd, shift) = (platform_cmd(), Modifiers::SHIFT);
+        let switch = if cfg!(target_os = "macos") { platform_ctrl() } else { cmd };
+        assert_eq!(shortcut_with(Key::Tab, switch), Some(TabShortcut::Cycle(1)));
+        assert_eq!(shortcut_with(Key::Tab, switch | shift), Some(TabShortcut::Cycle(-1)));
+        assert_eq!(shortcut_with(Key::T, cmd), Some(TabShortcut::New));
+        assert_eq!(shortcut_with(Key::W, cmd), Some(TabShortcut::CloseActive));
+        assert_eq!(shortcut_with(Key::S, cmd | shift), Some(TabShortcut::Scratchpads));
+        assert_eq!(shortcut_with(Key::S, cmd), None);
         for key in [Key::Tab, Key::T, Key::W, Key::Num1, Key::P, Key::Space] {
-            assert_eq!(shortcut_for(key, false, true), None, "{key:?} without Ctrl");
+            assert_eq!(shortcut_with(key, Modifiers::NONE), None, "{key:?} without Ctrl");
         }
-        assert_eq!(shortcut_for(Key::P, false, false), None);
+        assert_eq!(shortcut_with(Key::P, cmd), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(shortcut_with(Key::Tab, cmd), None, "Cmd+Tab switches apps");
+            assert_eq!(shortcut_with(Key::Space, cmd), None);
+            for key in [Key::T, Key::W] {
+                assert_eq!(shortcut_with(key, platform_ctrl()), None, "Ctrl+{key:?} belongs to text fields");
+            }
+        }
+    }
+
+    fn wheel(unit: egui::MouseWheelUnit, y: f32, modifiers: Modifiers) -> egui::Event {
+        egui::Event::MouseWheel { unit, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, modifiers }
+    }
+
+    #[test]
+    fn a_trackpad_zooms_one_step_per_notch() {
+        use egui::MouseWheelUnit::{Line, Point};
+        let mut rest = 0.0;
+        let points = |y| wheel(Point, y, Modifiers::COMMAND);
+        assert_eq!(zoom_steps(&[points(15.0)], &mut rest), 0);
+        assert_eq!(zoom_steps(&[points(15.0), points(15.0)], &mut rest), 1);
+        assert_eq!(zoom_steps(&[points(-120.0)], &mut rest), -2);
+        let mut rest = 0.0;
+        assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::COMMAND)], &mut rest), 1);
+        assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::NONE)], &mut rest), 0);
     }
 
     #[test]

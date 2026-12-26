@@ -17,6 +17,7 @@ pub mod platform;
 pub mod preview;
 pub mod scratchpads;
 pub mod selection;
+pub mod shortcuts;
 pub mod svg;
 pub mod system_image;
 pub mod tab;

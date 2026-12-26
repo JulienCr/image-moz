@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use super::theme::{self, Palette, icons};
+use crate::shortcuts;
 use crate::config::{Config, FolderSettings, MAX_SIZE, MIN_SIZE};
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::{Filter, QuickCounts, SortOrder};
@@ -552,7 +553,7 @@ pub fn show(
             events.open = true;
         }
         let pads = Button { icon: icons::NOTE_PENCIL, icon_size: 16.0, label: None, selected: false, filled: false };
-        if button(ui, pads).on_hover_text("Scratchpads de Claude Code (Ctrl+Maj+S)").clicked() {
+        if button(ui, pads).on_hover_text(format!("Scratchpads de Claude Code ({})", shortcuts::SCRATCHPADS)).clicked() {
             events.scratchpads = true;
         }
         separator(ui, p, narrow.separators);

@@ -10,6 +10,7 @@ use eframe::egui::{
 use super::status;
 use super::theme::{self, icons};
 use super::toolbar::{Button, button};
+use crate::shortcuts;
 use crate::scratchpads::{HAS_SOURCES, Scratchpad, ScratchpadSettings, Scanner, SourceFilter};
 
 const ROW_HEIGHT: f32 = 54.0;
@@ -45,7 +46,7 @@ pub fn header(ui: &mut Ui, settings: &mut ScratchpadSettings, scanner: &Scanner,
     ui.scope_builder(UiBuilder::new().max_rect(right).layout(Layout::right_to_left(Align::Center)), |ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
         let refresh = Button { icon: icons::ARROW_CLOCKWISE, icon_size: 14.0, label: Some("Rafraîchir"), selected: false, filled: true };
-        events.refresh = button(ui, refresh).on_hover_text("Relire les scratchpads (F5)").clicked();
+        events.refresh = button(ui, refresh).on_hover_text(format!("Relire les scratchpads ({})", shortcuts::RESCAN)).clicked();
         let advanced = Button { icon: icons::DOTS_THREE, icon_size: 16.0, label: Some("Avancé"), selected: false, filled: false };
         let response = button(ui, advanced);
         let before = *settings;
@@ -162,7 +163,7 @@ pub fn list(ui: &mut Ui, rows: &[&Scratchpad], scanner: &Scanner) -> Option<RowE
                     event = Some(RowEvent::CopyPath(row.path.clone()));
                     ui.close();
                 }
-                if ui.button("Ouvrir dans l'Explorateur").clicked() {
+                if ui.button(shortcuts::REVEAL_FOLDER).clicked() {
                     event = Some(RowEvent::Reveal(row.path.clone()));
                     ui.close();
                 }

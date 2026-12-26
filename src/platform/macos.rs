@@ -29,7 +29,7 @@ pub enum PlatformError {
     Unavailable,
     #[error("PNG encoding failed: {0}")]
     Png(#[from] image::ImageError),
-    #[error("clipboard format not available")]
+    #[error("fichiers introuvables")]
     FormatMissing,
     #[error("refusé par le presse-papiers")]
     Refused,

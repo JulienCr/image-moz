@@ -15,6 +15,7 @@ use eframe::egui::{
 
 use super::theme::{self, Palette, icons};
 use super::status;
+use crate::shortcuts;
 use crate::formats;
 use crate::ignored;
 use crate::config::Config;
@@ -1194,7 +1195,7 @@ impl Gallery {
                 out.right_clicked = Some(id);
             }
             response.context_menu(|ui| {
-                if ui.button("Afficher dans l'Explorateur").clicked() {
+                if ui.button(shortcuts::REVEAL_FILE).clicked() {
                     out.reveal = Some(id);
                     ui.close();
                 }

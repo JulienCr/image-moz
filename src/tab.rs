@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use eframe::egui::{self, Context};
 
+use crate::shortcuts;
 use crate::config::{self, Config, FolderSettings, WindowSession};
 use crate::geometry;
 use crate::ignored::Ignored;
@@ -281,7 +282,7 @@ impl Tab {
     /// Hover text of the tab: its folder's full path.
     pub fn tooltip(&self) -> String {
         if self.scratchpads.is_some() {
-            return "Scratchpads de Claude Code (Ctrl+Maj+S)".to_owned();
+            return format!("Scratchpads de Claude Code ({})", shortcuts::SCRATCHPADS);
         }
         self.root.display().to_string()
     }
