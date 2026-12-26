@@ -789,7 +789,6 @@ impl ImageMozApp {
         for window in self.windows.iter_mut() {
             window.geometry = None;
         }
-        self.handle_forwarded(ctx);
         self.pump(ctx);
         self.poll_copy(ctx);
         self.expire_toast(ctx);
@@ -1719,6 +1718,11 @@ impl ImageMozApp {
 }
 
 impl eframe::App for ImageMozApp {
+    /// Runs even when no window is drawn (minimized, other desktop): an open request must bring it back.
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_forwarded(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.begin_frame(&ctx);

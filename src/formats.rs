@@ -20,6 +20,12 @@ const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "stl", "3mf"];
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
 
+/// Every supported extension, lower case.
+pub fn extensions() -> impl Iterator<Item = &'static str> {
+    let listed = [EXTENSIONS, MODEL_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS];
+    listed.into_iter().flatten().copied().chain(["blend"])
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
     Image,
@@ -270,6 +276,14 @@ mod tests {
         }
         for no in ["a.txt", "a.psb", "noext", "a.blend1"] {
             assert!(!is_supported(Path::new(no)), "{no}");
+        }
+    }
+
+    #[test]
+    fn the_bundle_declares_every_format() {
+        let plist = include_str!("../installer/macos/Info.plist");
+        for ext in extensions() {
+            assert!(plist.contains(&format!("<string>{ext}</string>")), "{ext}");
         }
     }
 

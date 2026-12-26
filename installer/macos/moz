@@ -1,0 +1,4 @@
+#!/bin/sh
+# Opens a folder or a file in Image Moz; the current folder by default.
+target=$(realpath "${1:-.}") || exit 1
+exec open -a "Image Moz" "$target"
