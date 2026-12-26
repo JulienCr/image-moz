@@ -306,7 +306,8 @@ impl Tab {
     /// (Re)starts the watcher; false when the OS refuses (e.g. the folder is gone).
     fn arm_watcher(&mut self, ctx: &Context) -> bool {
         self.watcher = None;
-        match FolderWatcher::start(&self.root, self.recursive, self.change_tx.clone(), wake(ctx)) {
+        let (ignored, tx) = (self.ignored.clone(), self.change_tx.clone());
+        match FolderWatcher::start(&self.root, self.recursive, ignored, tx, wake(ctx)) {
             Ok(watcher) => {
                 self.watcher = Some(watcher);
                 true
@@ -342,6 +343,9 @@ impl Tab {
             return;
         }
         let before = std::mem::replace(&mut self.ignored, Arc::new(Ignored::new(patterns)));
+        if let Some(watcher) = &self.watcher {
+            watcher.set_ignored(self.ignored.clone());
+        }
         if !self.recursive || self.scratchpads.is_some() {
             return;
         }

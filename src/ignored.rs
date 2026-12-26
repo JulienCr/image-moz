@@ -2,6 +2,7 @@
 
 use std::path::{Path, is_separator};
 
+use crate::formats::is_supported;
 use crate::paths::fold;
 
 /// `text` as it is stored: parts joined by `/`, without outer spaces or separators; `None` if empty.
@@ -59,6 +60,28 @@ impl Ignored {
                 name.is_some_and(|n| wildcard(part, &fold(&n.to_string_lossy())))
             })
         })
+    }
+
+    /// Whether a change at `path` concerns an ignored folder: one holds it, or it is one by its
+    /// name. Read from the path alone, without touching the disk.
+    pub fn covers_path(&self, root: &Path, path: &Path) -> bool {
+        if self.patterns.is_empty() {
+            return false;
+        }
+        let Ok(below) = path.strip_prefix(root) else { return false };
+        let mut dir = root.to_path_buf();
+        let mut names = below.components().peekable();
+        while let Some(name) = names.next() {
+            dir.push(name);
+            // A file the app lists is not a folder, whatever its name.
+            if names.peek().is_none() && is_supported(path) {
+                return false;
+            }
+            if self.matches(&dir) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `rel_dir` below `root` is ignored or inside an ignored folder; `root` never is.
@@ -141,6 +164,18 @@ mod tests {
         assert!(r.covers(root, "a/chrome-1/b"));
         assert!(!r.covers(root, "a/b"));
         assert!(!r.covers(root, ""));
+    }
+
+    #[test]
+    fn a_changed_path_is_covered_from_its_folders_or_its_own_folder_name() {
+        let r = rules(&["chrome-*", "*.png"]);
+        let root = Path::new("/w");
+        for yes in ["/w/chrome-1", "/w/a/chrome-1/x.tmp", "/w/chrome-1/b.jpg", "/w/shots.png/a.jpg"] {
+            assert!(r.covers_path(root, Path::new(yes)), "{yes}");
+        }
+        for no in ["/w/a.png", "/w/a/b.jpg", "/w", "/elsewhere/chrome-1"] {
+            assert!(!r.covers_path(root, Path::new(no)), "{no}");
+        }
     }
 
     #[cfg(target_os = "macos")]
