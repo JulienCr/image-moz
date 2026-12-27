@@ -1407,6 +1407,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_reported_gone_takes_the_files_listed_under_it() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let mut tab = Tab::open(&ctx, d[0].clone(), recursive(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        let mut found = listed_in(&d[0], "moved", 2);
+        found.extend(listed_in(&d[0], "kept", 1));
+        tx.send(Scanned::Done(Ok(found))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+
+        tab.change_tx.send(FsChange::Remove(d[0].join("moved"))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        assert_eq!((tab.library.len(), tab.gallery.order().len()), (1, 1));
+    }
+
+    #[test]
     fn a_first_scan_lists_its_batches_as_they_come_and_replays_deletions_at_the_end() {
         let (root, d) = dirs(1);
         let (ctx, mut thumbs) = headless(root.path());
