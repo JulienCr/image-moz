@@ -15,10 +15,9 @@ use std::time::{Duration, Instant};
 use image::{ImageFormat, ImageReader, Limits as ImageLimits, RgbaImage};
 use serde::Deserialize;
 
-use super::converted::{CEILING, Converted};
+use super::converted::{Converted, mark_read};
 use super::reader::unreadable;
 use crate::formats::{DecodeError, MAX_PIXELS};
-use crate::lru;
 use crate::media::player::{LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE};
 
 const FOLDERS: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
@@ -391,8 +390,14 @@ impl Drop for Running {
     }
 }
 
+/// Ended from outside, by [`stop_all`] or anyone: what it wrote is a part that looks like a whole.
+/// FFmpeg catches `SIGTERM` and `SIGINT` and exits with 255.
+fn interrupted(status: ExitStatus) -> bool {
+    status.code().is_none_or(|code| code == 255)
+}
+
 /// Runs `command`, hands its output to `on` as it comes and says whether it succeeded. Past
-/// `limits`, or when `on` fails or panics, the process is killed.
+/// `limits`, or when `on` fails or panics, the process is killed. An interrupted one is an error.
 fn run(
     command: &mut Command,
     limits: Limits,
@@ -424,6 +429,10 @@ fn run(
         }
         thread::sleep(Duration::from_millis(2));
     };
+    if interrupted(status) {
+        log::warn!("{:?} was interrupted ({status})", command.get_program());
+        return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+    }
     if !status.success() {
         let tail = errors.recv_timeout(Duration::from_secs(1)).unwrap_or_default();
         log::warn!("{:?} failed ({status}): {}", command.get_program(), String::from_utf8_lossy(&tail).trim());
@@ -492,6 +501,12 @@ struct Encoder {
     errors: Receiver<Vec<u8>>,
 }
 
+impl Encoder {
+    fn advance(&self) -> MutexGuard<'_, Advance> {
+        self.advance.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 /// What FFmpeg last reported, and when that last changed.
 struct Advance {
     /// Frames, bytes written and microseconds of output.
@@ -557,9 +572,9 @@ impl Conversion {
             return Progress::Done(self.target.clone());
         }
         let Some(encoder) = &self.encoder else { return Progress::Failed(conversion_failed()) };
-        let (frames, out_time, since) = {
-            let advance = encoder.advance.lock().unwrap_or_else(|e| e.into_inner());
-            (advance.marks[0], Duration::from_micros(advance.marks[2]), advance.at.elapsed())
+        let (out_time, since) = {
+            let advance = encoder.advance();
+            (Duration::from_micros(advance.marks[2]), advance.at.elapsed())
         };
         if let Some(duration) = self.duration {
             let percent = (out_time.as_secs_f64() / duration.as_secs_f64() * 100.0).min(99.0) as u8;
@@ -582,9 +597,12 @@ impl Conversion {
         if status.success() {
             return self.finish();
         }
+        // Counted now that the reader is done: an earlier look may have missed the last report.
+        let frames = encoder.advance().marks[0];
         let why = format!("{status}: {}", String::from_utf8_lossy(&tail).trim());
         // Not one picture out: the hardware encoder is missing, or the size is above what it takes.
         if frames == 0
+            && !interrupted(status)
             && let Some(args) = self.fallback.take()
         {
             log::warn!("encoding {} in software after {why}", self.source.display());
@@ -610,7 +628,9 @@ impl Conversion {
         }
         self.encoder = None;
         self.done = true;
-        purge_in_background(self.target.clone());
+        // Last written before a sleep or a slow poll, maybe: made now, for the purges to come.
+        let _ = mark_read(&self.target);
+        purge_in_background(self.cache.clone(), self.target.clone());
         Progress::Done(self.target.clone())
     }
 
@@ -627,10 +647,9 @@ fn conversion_failed() -> DecodeError {
     DecodeError::Media(CONVERSION_FAILED.into())
 }
 
-fn purge_in_background(made: PathBuf) {
+fn purge_in_background(cache: Converted, made: PathBuf) {
     let purge = move || {
-        let Some(dir) = made.parent() else { return };
-        if let Err(e) = lru::purge_keeping(dir, "mp4", CEILING, Some(&made)) {
+        if let Err(e) = cache.purge(&made) {
             log::warn!("converted files not purged: {e}");
         }
     };
@@ -826,6 +845,28 @@ pub(crate) mod tests {
         assert!(matches!(decode_png(&png), Err(DecodeError::Media(m)) if m.contains("trop grande")));
     }
 
+    #[test]
+    fn an_interrupted_ffmpeg_gives_neither_sound_nor_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut png = Vec::new();
+        RgbaImage::new(8, 8).write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+        std::fs::write(dir.path().join("ffmpeg.png"), &png).unwrap();
+        let tools = Tools { ffmpeg: dir.path().join("ffmpeg"), ffprobe: PathBuf::new() };
+        let interrupted = |e: DecodeError| matches!(e, DecodeError::Io(e) if e.kind() == io::ErrorKind::Interrupted);
+        // As `stop_all` ends it, then as FFmpeg answers a `SIGTERM`.
+        for end in ["kill -KILL $$", "kill -TERM $$", "exit 255"] {
+            script(dir.path(), "ffmpeg", &format!("printf abcdefgh\n{end}\n"));
+            let mut heard = 0;
+            let outcome = samples(&tools, Path::new("/a.mkv"), |some| heard += some.len());
+            assert!(heard == 2 && outcome.is_err_and(interrupted), "{end}: {heard}");
+            script(dir.path(), "ffmpeg", &format!("cat \"$0.png\"\n{end}\n"));
+            assert!(frame(&tools, Path::new("/a.mkv"), Duration::ZERO).is_err_and(interrupted), "{end}");
+        }
+        // A damaged file is another matter: what it gave is drawn.
+        script(dir.path(), "ffmpeg", "printf abcdefgh\nexit 1\n");
+        assert!(samples(&tools, Path::new("/a.mkv"), |_| {}).is_ok());
+    }
+
     fn is_alive(pid: &str) -> bool {
         Command::new("/bin/ps").args(["-p", pid]).stdout(Stdio::null()).status().unwrap().success()
     }
@@ -986,9 +1027,29 @@ pub(crate) mod tests {
         assert_eq!(own_frame(&made).ok().expect("macOS reads it").0.dimensions(), (162, 92));
     }
 
-    /// Wider than the hardware H.264 encoder takes, which fails as a Mac without one does.
     #[test]
-    fn what_the_hardware_refuses_is_encoded_in_software() {
+    fn only_a_failure_without_any_picture_is_tried_again_in_software() {
+        let dir = tempfile::tempdir().unwrap();
+        // As a Mac without a hardware encoder: only the software arguments give a file.
+        let body = "echo run >> \"$0.runs\"\ncase \"$*\" in\n*'-allow_sw 1'*) printf whole > \"$out\";;\n\
+                    *) if [ -f \"$0.draws\" ]; then echo frame=5; fi; exit 187;;\nesac";
+        let tools = fake(dir.path(), body);
+        let runs = || std::fs::read_to_string(dir.path().join("ffmpeg.runs")).unwrap().lines().count();
+        let source = fixture("vp9_opus.webm");
+        let mut first = Conversion::start(&tools, &source, &cache(dir.path())).unwrap();
+        assert!(matches!(finish(&mut first), Progress::Done(_)));
+        assert_eq!(runs(), 2);
+        // A failure after pictures came out is not the encoder's absence.
+        std::fs::write(dir.path().join("ffmpeg.draws"), b"").unwrap();
+        let other = Converted::open(dir.path().join("other")).unwrap();
+        let mut second = Conversion::start(&tools, &source, &other).unwrap();
+        assert!(matches!(finish(&mut second), Progress::Failed(_)));
+        assert!(runs() == 3 && files(&other).is_empty());
+    }
+
+    /// The real software arguments: above 4096 wide, hardware H.264 refuses as a missing one does.
+    #[test]
+    fn the_software_encoder_takes_what_the_hardware_refuses() {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("wide.mkv");
         make(&["-f", "lavfi", "-i", "color=s=4400x64:d=0.2", "-c:v", "libvpx-vp9"], &source);
@@ -1004,11 +1065,14 @@ pub(crate) mod tests {
         let cache = cache(dir.path());
         let mut conversion = Conversion::start(&find().unwrap(), &source, &cache).unwrap();
         let start = Instant::now();
-        while files(&cache).is_empty() {
+        // Bytes, not only the file: an encoder that fails to open leaves it empty, and is replaced.
+        let filled = |name: &String| std::fs::metadata(cache.dir().join(name)).is_ok_and(|m| m.len() > 0);
+        let written = || files(&cache).iter().any(filled);
+        while !written() {
+            assert!(matches!(conversion.poll(), Progress::Running(_)));
             assert!(start.elapsed() < WAIT, "nothing written");
             thread::sleep(Duration::from_millis(2));
         }
-        assert!(matches!(conversion.poll(), Progress::Running(_)));
         let pid = pid(&conversion);
         assert!(is_alive(&pid));
         drop(conversion);

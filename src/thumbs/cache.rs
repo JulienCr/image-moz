@@ -233,6 +233,18 @@ mod tests {
     }
 
     #[test]
+    fn purge_to_takes_the_entries_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
+        cache.put(ThumbKey(1), &thumb(8, 8)).unwrap();
+        let other = dir.path().join("notes.txt");
+        fs::write(&other, b"kept").unwrap();
+        let entry = fs::metadata(cache.path_for(ThumbKey(1))).unwrap().len();
+        assert_eq!(cache.purge_to(0).unwrap(), entry);
+        assert!(!cache.path_for(ThumbKey(1)).exists() && other.exists());
+    }
+
+    #[test]
     fn remove_drops_only_the_given_key() {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();

@@ -9,11 +9,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime};
 
+use crate::lru;
 use crate::thumbs::key_for;
 
 /// What the converted files may total.
 pub const CEILING: u64 = 2 << 30;
 const STALE: Duration = Duration::from_secs(3600);
+/// A file made or read this recently may not be open yet: a player opens it or gives up within
+/// `LOAD_TIMEOUT`, and this is three times that.
+const SPARED: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct Converted {
@@ -49,9 +53,21 @@ impl Converted {
     /// The conversion of `source` as it is now, marked as just read.
     pub fn get(&self, source: &Path) -> Option<PathBuf> {
         let path = self.target(source).ok()?;
-        let file = OpenOptions::new().write(true).open(&path).ok()?;
-        let _ = file.set_modified(SystemTime::now());
+        mark_read(&path).ok()?;
         Some(path)
+    }
+
+    /// Brings the converted files down to [`CEILING`], least recently read first. `made`, the one
+    /// just converted, stays whatever its size.
+    pub(super) fn purge(&self, made: &Path) -> io::Result<u64> {
+        self.purge_to(CEILING, made)
+    }
+
+    fn purge_to(&self, ceiling: u64, made: &Path) -> io::Result<u64> {
+        let spared = |path: &Path, read: SystemTime| {
+            path == made || !read.elapsed().is_ok_and(|age| age >= SPARED)
+        };
+        lru::purge_sparing(&self.dir, ceiling, is_converted, spared)
     }
 
     /// Where the conversion of `source` as it is now belongs.
@@ -62,16 +78,39 @@ impl Converted {
     }
 }
 
-/// A `{key}.{pid}-{n}.part` untouched for an hour whose process is gone. The age alone would not
-/// do: a long conversion that slept with the Mac looks old as it wakes.
+/// Marks a converted file as just made or read; an error when it is not there.
+pub(super) fn mark_read(path: &Path) -> io::Result<()> {
+    let file = OpenOptions::new().write(true).open(path)?;
+    let _ = file.set_modified(SystemTime::now());
+    Ok(())
+}
+
+// Only names the app gives are ever deleted: the folder may be one of the user's, by the variable.
+
+fn is_key(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// A `{key}.mp4`.
+fn is_converted(path: &Path) -> bool {
+    path.file_name().and_then(|n| n.to_str()?.strip_suffix(".mp4")).is_some_and(is_key)
+}
+
+/// The pid in a `{key}.{pid}-{n}.part`.
+fn part_owner(path: &Path) -> Option<u32> {
+    let (key, owner) = path.file_name()?.to_str()?.strip_suffix(".part")?.split_once('.')?;
+    let (pid, n) = owner.split_once('-')?;
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    (is_key(key) && digits(pid) && digits(n)).then(|| pid.parse().ok())?
+}
+
+/// A partial file untouched for an hour whose process is gone. The age alone would not do: a long
+/// conversion that slept with the Mac looks old as it wakes.
 fn is_abandoned(path: &Path) -> bool {
-    if path.extension().is_none_or(|e| e != "part") {
-        return false;
-    }
+    let Some(owner) = part_owner(path) else { return false };
     let modified = fs::metadata(path).and_then(|m| m.modified());
     let stale = modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE));
-    let owner = path.file_stem().and_then(|s| Path::new(s).extension()?.to_str()?.split_once('-'));
-    stale && !owner.is_some_and(|(pid, _)| pid.parse().is_ok_and(is_alive))
+    stale && !is_alive(owner)
 }
 
 fn is_alive(pid: u32) -> bool {
@@ -97,15 +136,44 @@ mod tests {
             OpenOptions::new().write(true).open(&path).unwrap().set_modified(modified).unwrap();
             path
         };
-        let abandoned = file(format!("00ab.{gone}-0.part"), old);
+        let key = "0123456789abcdef";
+        let abandoned = file(format!("{key}.{gone}-0.part"), old);
         let kept = [
-            file(format!("00ab.{live}-0.part"), old),
-            file(format!("00ab.{gone}-1.part"), SystemTime::now()),
-            file("00ab.mp4".into(), old),
+            file(format!("{key}.{live}-0.part"), old),
+            file(format!("{key}.{gone}-1.part"), SystemTime::now()),
+            file(format!("{key}.mp4"), old),
+            // Not names of the app.
+            file("film.part".into(), old),
+            file(format!("film.{gone}-0.part"), old),
+            file(format!("{key}.{gone}.part"), old),
+            file(format!("{key}.{gone}-x.part"), old),
+            file(format!("{key}0.{gone}-0.part"), old),
         ];
         Converted::open(dir.path().to_path_buf()).unwrap();
         assert!(!abandoned.exists());
-        assert!(kept.iter().all(|p| p.exists()));
+        assert!(kept.iter().all(|p| p.exists()), "{kept:?}");
+    }
+
+    #[test]
+    fn a_purge_takes_only_old_converted_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Converted::open(dir.path().to_path_buf()).unwrap();
+        let file = |name: &str, age: Duration| {
+            let path = dir.path().join(name);
+            fs::write(&path, [0; 100]).unwrap();
+            let file = OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_modified(SystemTime::now() - age).unwrap();
+            path
+        };
+        let old = 2 * SPARED;
+        let gone = file("00000000000000aa.mp4", old);
+        let made = file("00000000000000bb.mp4", old);
+        // Just announced by another conversion, or just handed out: not opened yet.
+        let fresh = file("00000000000000cc.mp4", Duration::ZERO);
+        let foreign = ["holiday.mp4", "00000000000000DD.mp4", "0000000000000aa.mp4"].map(|n| file(n, old));
+        assert_eq!(cache.purge_to(0, &made).unwrap(), 100);
+        assert!(!gone.exists() && made.exists() && fresh.exists());
+        assert!(foreign.iter().all(|p| p.exists()));
     }
 
     #[test]
