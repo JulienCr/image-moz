@@ -53,10 +53,17 @@ objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AV
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["CGImageDestination"] }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["CFDate", "CFRunLoop"] }
 
 [dev-dependencies]
+libtest-mimic = "0.8.2"
 tempfile = "3.27.0"
 threemf = "0.8.1"
+
+# Not libtest: on macOS the players need the main thread to run its run loop.
+[[test]]
+name = "media_player"
+harness = false
 
 # Decoders are far too slow unoptimized; keep our own code debuggable.
 [profile.dev.package.image]

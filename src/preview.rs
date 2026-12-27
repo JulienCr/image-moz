@@ -667,7 +667,6 @@ mod tests {
         crate::media::fixture(name)
     }
 
-    #[cfg(windows)]
     fn silent_preview(ctx: &Context, name: &str) -> PreviewState {
         let mut preview = PreviewState::open(ctx, 0, media_fixture(name), None);
         preview.set_volume(MUTED);
@@ -694,8 +693,8 @@ mod tests {
         assert_eq!(frame_target(Vec2::ZERO, 2048), (64, 64));
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn a_video_plays_into_one_texture_and_stepping_away_drops_the_player() {
         let ctx = Context::default();
         let mut preview = silent_preview(&ctx, "h264_aac.mp4");
@@ -712,8 +711,8 @@ mod tests {
         assert!(!preview.has_player() && preview.status().is_none() && preview.image.is_none());
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn a_reloaded_media_keeps_its_paused_state() {
         let ctx = Context::default();
         let mut preview = silent_preview(&ctx, "h264_aac.mp4");
@@ -730,8 +729,8 @@ mod tests {
         assert_eq!(preview.is_playing(), Some(true));
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn a_video_container_without_picture_behaves_as_a_sound() {
         let ctx = Context::default();
         let mut preview = silent_preview(&ctx, "audio_only.mkv");
@@ -739,8 +738,8 @@ mod tests {
         assert!(preview.duration().is_some());
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn a_sound_shows_its_waveform_and_a_deleted_file_stops_playing() {
         let ctx = Context::default();
         let mut preview = silent_preview(&ctx, "tone.ogg");
@@ -752,6 +751,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn an_unreadable_media_reports_a_french_error_and_drops_its_player() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("broken.mp4");

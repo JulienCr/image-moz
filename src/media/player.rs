@@ -4,7 +4,6 @@
 //! and queues commands, so it never blocks.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -50,7 +49,6 @@ pub(super) struct State {
 pub(super) struct Shared {
     state: Mutex<State>,
     pub(super) frame: Mutex<Option<ColorImage>>,
-    pub(super) exited: AtomicBool,
 }
 
 impl Shared {
@@ -94,7 +92,6 @@ impl Player {
                 seek_seq: 0,
             }),
             frame: Mutex::new(None),
-            exited: AtomicBool::new(false),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let job = Job {
@@ -170,11 +167,6 @@ impl Player {
 
     pub fn set_volume(&self, volume: Volume) {
         let _ = self.tx.send(Msg::Volume(volume));
-    }
-
-    #[cfg(test)]
-    pub(super) fn shared(&self) -> Arc<Shared> {
-        self.shared.clone()
     }
 }
 

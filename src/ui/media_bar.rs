@@ -310,14 +310,12 @@ mod tests {
     }
 
     /// A preview drawn frame by frame in an off-screen context, with an unseen pointer driven by events.
-    #[cfg(windows)]
     struct Screen {
         ctx: eframe::egui::Context,
         state: PreviewState,
         size: eframe::egui::Vec2,
     }
 
-    #[cfg(windows)]
     impl Screen {
         /// Always muted: nothing may come out of the speakers while the suite runs.
         const MUTED: Volume = Volume { level: 0.0, muted: true };
@@ -389,8 +387,8 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn the_play_button_and_the_progress_bar_drive_a_video() {
         let mut screen = Screen::open("h264_aac.mp4", vec2(800.0, 500.0));
         screen.run_until("the first frame", |p| p.image.is_some());
@@ -410,8 +408,8 @@ mod tests {
         assert_eq!(screen.state.is_playing(), Some(false), "seeking does not play");
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn clicking_the_waveform_seeks_a_sound() {
         let mut screen = Screen::open("tone.wav", vec2(900.0, 500.0));
         screen.run_until("the waveform and the duration", |p| p.image.is_some() && p.duration().is_some());
@@ -424,8 +422,8 @@ mod tests {
         assert!((seconds - 0.5).abs() < 0.05, "{seconds}");
     }
 
-    #[cfg(windows)]
     #[test]
+    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
     fn the_bar_draws_at_every_window_size_without_trouble() {
         for size in [vec2(1600.0, 900.0), vec2(480.0, 320.0), vec2(260.0, 200.0), vec2(120.0, 90.0)] {
             for name in ["h264_aac.mp4", "tone.mp3"] {
