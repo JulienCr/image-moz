@@ -425,6 +425,7 @@ pub(crate) mod fixtures {
     pub const READ: &[&str] = &["h264_aac.mp4", "h265_aac.mov", "av1_opus.webm", "h264_aac.mkv", "vp9_opus.webm"];
     /// A file the video reader opens and finds only sound in.
     pub const SOUND_ONLY: &str = "audio_only.mkv";
+    pub const SOUNDS: &[&str] = &["tone.wav", "tone.mp3", "tone.ogg"];
 }
 
 #[cfg(test)]

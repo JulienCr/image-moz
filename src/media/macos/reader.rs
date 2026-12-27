@@ -24,31 +24,26 @@ use objc2_core_graphics::CGImage;
 use objc2_core_media::CMTime;
 use objc2_foundation::{NSDictionary, NSNumber, NSString, NSURL};
 
+use super::ffmpeg::{self, Tools};
+use super::read_or_fall_back;
 use crate::formats::DecodeError;
 use crate::media::peaks::{Peaks, WAVEFORM_SIZE, draw_waveform};
 use crate::system_image::to_rgba;
 
 const FRAME_TIME_CAP: Duration = Duration::from_secs(3);
+const NO_SOUND: &str = "Ce fichier ne contient pas de piste audio";
 pub(super) const UNREADABLE: &str = "Fichier multimédia illisible ou incomplet";
 /// `kAudioFormatLinearPCM`.
 const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 
-type Read = Result<(RgbaImage, Option<Duration>), Refused>;
+type Picture = (RgbaImage, Option<Duration>);
+type Read = Result<Picture, Refused>;
 
 /// Why AVFoundation gave nothing.
 pub enum Refused {
     /// No track could be opened: not a format macOS reads.
     ByMacos,
     Failed(DecodeError),
-}
-
-impl From<Refused> for DecodeError {
-    fn from(refused: Refused) -> Self {
-        match refused {
-            Refused::ByMacos => unreadable(),
-            Refused::Failed(e) => e,
-        }
-    }
 }
 
 fn unreadable() -> DecodeError {
@@ -102,19 +97,56 @@ fn displayed_size(track: &AVAssetTrack) -> (u32, u32) {
 }
 
 /// Displayed size of the first video stream, or the waveform size when there is none.
-pub fn video_dimensions(path: &Path) -> Result<(u32, u32), Refused> {
-    autoreleasepool(|_| Ok(open(path)?.video.as_deref().map_or(WAVEFORM_SIZE, displayed_size)))
+pub fn video_dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
+    read_or_fall_back(path, ffmpeg::find, || own_dimensions(path), |tools| {
+        Ok(ffmpeg::probe(tools, path)?.video.map_or(WAVEFORM_SIZE, |v| v.size))
+    })
 }
 
 /// One representative frame, upright and opaque, with the media duration.
-pub fn video_frame(path: &Path) -> Read {
+pub fn video_frame(path: &Path) -> Result<Picture, DecodeError> {
+    read_or_fall_back(path, ffmpeg::find, || own_frame(path), |tools| {
+        let probe = ffmpeg::probe(tools, path)?;
+        if probe.video.is_none() {
+            return envelope_by_ffmpeg(tools, path, &probe);
+        }
+        let at = probe.duration.map_or(Duration::ZERO, frame_time);
+        Ok((ffmpeg::frame(tools, path, at)?, probe.duration))
+    })
+}
+
+/// Peak envelope of an audio file as a transparent image of [`WAVEFORM_SIZE`].
+pub fn waveform(path: &Path) -> Result<Picture, DecodeError> {
+    read_or_fall_back(path, ffmpeg::find, || own_waveform(path), |tools| {
+        envelope_by_ffmpeg(tools, path, &ffmpeg::probe(tools, path)?)
+    })
+}
+
+fn envelope_by_ffmpeg(tools: &Tools, path: &Path, probe: &ffmpeg::Probe) -> Result<Picture, DecodeError> {
+    if probe.audio.is_none() {
+        return Err(DecodeError::Media(NO_SOUND.into()));
+    }
+    let mut peaks = Peaks::default();
+    ffmpeg::samples(tools, path, |samples| peaks.add(samples.iter().copied()))?;
+    Ok((draw_waveform(&peaks.finish()), probe.duration))
+}
+
+fn frame_time(duration: Duration) -> Duration {
+    (duration / 10).min(FRAME_TIME_CAP)
+}
+
+fn own_dimensions(path: &Path) -> Result<(u32, u32), Refused> {
+    autoreleasepool(|_| Ok(open(path)?.video.as_deref().map_or(WAVEFORM_SIZE, displayed_size)))
+}
+
+fn own_frame(path: &Path) -> Read {
     autoreleasepool(|_| {
         let asset = open(path)?;
         if asset.video.is_none() {
             return envelope(&asset);
         }
         let duration = asset.duration();
-        let target = duration.map_or(Duration::ZERO, |d| (d / 10).min(FRAME_TIME_CAP));
+        let target = duration.map_or(Duration::ZERO, frame_time);
         let generator = unsafe { AVAssetImageGenerator::assetImageGeneratorWithAsset(&asset.asset) };
         unsafe {
             generator.setAppliesPreferredTrackTransform(true);
@@ -149,14 +181,13 @@ fn opaque(image: &CGImage) -> Option<RgbaImage> {
     Some(frame)
 }
 
-/// Peak envelope of an audio file as a transparent image of [`WAVEFORM_SIZE`].
-pub fn waveform(path: &Path) -> Read {
+fn own_waveform(path: &Path) -> Read {
     autoreleasepool(|_| envelope(&open(path)?))
 }
 
 fn envelope(asset: &Asset) -> Read {
     let Some(track) = &asset.audio else {
-        return Err(failed("Ce fichier ne contient pas de piste audio"));
+        return Err(failed(NO_SOUND));
     };
     let (reader, output) = pcm_reader(&asset.asset, track).ok_or_else(|| Refused::Failed(unreadable()))?;
     let mut peaks = Peaks::default();
@@ -221,15 +252,59 @@ fn add_next(output: &AVAssetReaderTrackOutput, bytes: &mut Vec<u8>, peaks: &mut 
 #[cfg(test)]
 pub(crate) mod fixtures {
     /// The containers this OS reads, all holding the same picture.
-    pub const READ: &[&str] = &["h264_aac.mp4", "h265_aac.mov"];
+    pub const READ: &[&str] = &["h264_aac.mp4", "h265_aac.mov", "h264_aac.mkv", "av1_opus.webm", "vp9_opus.webm"];
     /// A file the video reader opens and finds only sound in.
     pub const SOUND_ONLY: &str = "tone.wav";
+    pub const SOUNDS: &[&str] = &["tone.wav", "tone.mp3", "tone.ogg", "audio_only.mkv"];
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::media::fixture;
+    use crate::media::macos::ffmpeg::tests::make;
+
+    const VP9: [&str; 8] =
+        ["-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"];
+
+    #[test]
+    fn a_picture_macos_cannot_decode_comes_from_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vp9.mp4");
+        make(&VP9, &path);
+        assert!(matches!(own_frame(&path), Err(Refused::Failed(DecodeError::Media(_)))));
+        let (image, duration) = video_frame(&path).unwrap();
+        assert_eq!(image.dimensions(), (160, 90));
+        let [r, g, b, a] = image.get_pixel(80, 45).0;
+        assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
+        assert!(duration.is_some());
+        assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
+    }
+
+    #[test]
+    fn any_file_name_reaches_ffmpeg_as_a_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["-y.mkv", "a:b.mkv", "100% %d.mkv", "l'été.mkv", "concat:x|y.mkv", "http:x.webm"] {
+            let path = dir.path().join(name);
+            let source = if name.ends_with("webm") { "vp9_opus.webm" } else { "h264_aac.mkv" };
+            std::fs::copy(fixture(source), &path).unwrap();
+            assert_eq!(video_frame(&path).unwrap().0.dimensions(), (160, 90), "{name}");
+            assert_eq!(waveform(&path).unwrap().0.dimensions(), WAVEFORM_SIZE, "{name}");
+        }
+    }
+
+    #[test]
+    fn wide_pixels_and_rotation_match_what_is_announced() {
+        let dir = tempfile::tempdir().unwrap();
+        let wide = dir.path().join("wide.mkv");
+        make(&["-f", "lavfi", "-i", "color=s=160x90:d=0.2,setsar=2", "-c:v", "libx264"], &wide);
+        let turned = dir.path().join("turned.mkv");
+        make(&["-display_rotation", "-90", "-i", wide.to_str().unwrap(), "-c", "copy"], &turned);
+        for (path, size) in [(wide, (320, 90)), (turned, (90, 320))] {
+            assert_eq!(video_dimensions(&path).unwrap(), size);
+            assert_eq!(video_frame(&path).unwrap().0.dimensions(), size);
+        }
+    }
 
     #[test]
     fn prores_is_decoded() {
@@ -242,11 +317,11 @@ mod tests {
     #[test]
     fn only_a_format_without_any_track_is_refused_by_macos() {
         for name in ["h264_aac.mkv", "audio_only.mkv", "av1_opus.webm", "vp9_opus.webm"] {
-            assert!(matches!(video_frame(&fixture(name)), Err(Refused::ByMacos)), "{name}");
+            assert!(matches!(own_frame(&fixture(name)), Err(Refused::ByMacos)), "{name}");
         }
-        let missing = video_frame(&fixture("missing.mp4"));
+        let missing = own_frame(&fixture("missing.mp4"));
         assert!(matches!(missing, Err(Refused::Failed(DecodeError::Io(_)))));
-        assert!(matches!(waveform(&fixture("steps.mp4")), Err(Refused::Failed(_))));
+        assert!(matches!(own_waveform(&fixture("steps.mp4")), Err(Refused::Failed(_))));
     }
 
     #[test]

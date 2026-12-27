@@ -32,7 +32,7 @@ pub fn waveform(path: &Path) -> Result<(RgbaImage, Option<Duration>), DecodeErro
 mod tests {
     use std::sync::mpsc;
 
-    use super::backend::fixtures::{READ, SOUND_ONLY};
+    use super::backend::fixtures::{READ, SOUND_ONLY, SOUNDS};
     use super::*;
     use crate::media::fixture;
 
@@ -120,7 +120,7 @@ mod tests {
 
     #[test]
     fn waveform_draws_loud_then_silent_halves() {
-        for name in ["tone.wav", "tone.mp3", "tone.ogg"] {
+        for &name in SOUNDS {
             let (image, duration) = within(move || waveform(&fixture(name)).unwrap());
             assert_eq!(image.dimensions(), WAVEFORM_SIZE, "{name}");
             let seconds = duration.unwrap_or_default().as_secs_f32();
