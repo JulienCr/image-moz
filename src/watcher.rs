@@ -380,7 +380,8 @@ impl Stabilizer {
             let signature = (meta.len(), meta.modified().ok());
             if entry.signature != Some(signature) {
                 entry.signature = Some(signature);
-                entry.since = now;
+                // Stamped once read: a stall since `now` must not count as quiet time.
+                entry.since = Instant::now();
                 return true;
             }
             if now.duration_since(entry.since) < STABLE_FOR || File::open(path).is_err() {
@@ -512,21 +513,35 @@ mod tests {
 
     #[test]
     fn slow_writer_emits_once_after_stable() {
-        let dir = tempfile::tempdir().unwrap();
-        let (_w, rx) = start(dir.path(), false);
-        let p = dir.path().join("slow.png");
-        let bytes = png_bytes(3);
-        let mut file = File::create(&p).unwrap();
-        for chunk in bytes.chunks(bytes.len().div_ceil(4)) {
-            file.write_all(chunk).unwrap();
-            file.flush().unwrap();
-            std::thread::sleep(Duration::from_millis(150));
+        for _ in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let (_w, rx) = start(dir.path(), false);
+            let p = dir.path().join("slow.png");
+            let bytes = png_bytes(3);
+            // Taken before each write, so that a stall of this thread only widens what is measured.
+            let mut began = Instant::now();
+            let mut file = File::create(&p).unwrap();
+            let mut untouched = Duration::ZERO;
+            let mut early = Vec::new();
+            for chunk in bytes.chunks(bytes.len().div_ceil(4)) {
+                early.extend(rx.recv_timeout(Duration::from_millis(150)));
+                let previous = std::mem::replace(&mut began, Instant::now());
+                file.write_all(chunk).unwrap();
+                file.flush().unwrap();
+                untouched = untouched.max(previous.elapsed());
+            }
+            // Left alone this long, the file may rightly have been reported half written.
+            if untouched >= STABLE_FOR {
+                continue;
+            }
+            assert_eq!(early, [], "emitted while the file was being written");
+            assert_eq!(next(&rx), FsChange::Upsert(p.clone()));
+            assert!(began.elapsed() >= STABLE_FOR, "emitted before the file was stable");
+            assert!(crate::formats::decode(&p).is_ok());
+            assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Err(RecvTimeoutError::Timeout));
+            return;
         }
-        let last_chunk_at = Instant::now() - Duration::from_millis(150);
-        assert_eq!(next(&rx), FsChange::Upsert(p.clone()));
-        assert!(last_chunk_at.elapsed() >= STABLE_FOR, "emitted before the file was stable");
-        assert!(crate::formats::decode(&p).is_ok());
-        assert_eq!(rx.recv_timeout(Duration::from_secs(1)), Err(RecvTimeoutError::Timeout));
+        panic!("5 tries, and this machine never kept two writes less than {STABLE_FOR:?} apart");
     }
 
     #[test]
@@ -653,9 +668,10 @@ mod tests {
             write_png(&sub.join(tmp), 1);
             fs::rename(sub.join(tmp), sub.join(target)).unwrap();
         }
-        let changes = drain(&rx);
+        let target = sub.join("a.png");
+        let changes = drain_from(&rx, &FsChange::Upsert(target.clone()));
         assert!(!changes.contains(&FsChange::Rescan), "{changes:?}");
-        assert_eq!(changes.last(), Some(&FsChange::Upsert(sub.join("a.png"))));
+        assert_eq!(last_about(&changes, &target), Some(&FsChange::Upsert(target.clone())));
     }
 
     #[test]
@@ -676,11 +692,16 @@ mod tests {
 
         fs::rename(root.join("moved"), out.path().join("moved")).unwrap();
         fs::remove_dir_all(root.join("deleted")).unwrap();
-        for change in drain(&rx) {
+        let mut apply = |change: FsChange| {
             if let FsChange::Remove(path) = &change {
                 library.apply(&change, Instant::now());
                 library.remove_under(path);
             }
+            library.len()
+        };
+        while apply(next(&rx)) > 1 {}
+        for change in drain(&rx) {
+            apply(change);
         }
         let left: Vec<_> = library.iter().map(|e| e.rel_dir.as_str()).collect();
         assert_eq!(left, ["kept/deep"]);
@@ -710,6 +731,22 @@ mod tests {
         ] {
             assert!(!is_wsl_path(Path::new(no)), "{no}");
         }
+    }
+
+    /// Every change up to `wanted`, however slow the machine, then those of the second after.
+    #[cfg(target_os = "macos")]
+    fn drain_from(rx: &Receiver<FsChange>, wanted: &FsChange) -> Vec<FsChange> {
+        let mut changes = vec![next(rx)];
+        while changes.last() != Some(wanted) {
+            changes.push(next(rx));
+        }
+        changes.extend(drain(rx));
+        changes
+    }
+
+    #[cfg(target_os = "macos")]
+    fn last_about<'a>(changes: &'a [FsChange], path: &Path) -> Option<&'a FsChange> {
+        changes.iter().rev().find(|c| matches!(c, FsChange::Upsert(p) | FsChange::Remove(p) if p == path))
     }
 
     /// Every change until the watcher stays quiet for a second.
@@ -761,9 +798,10 @@ mod tests {
         let tmp = dir.path().join("a.tmp");
         write_png(&tmp, 2);
         fs::rename(&tmp, &p).unwrap();
-        assert_eq!(drain(&rx).last(), Some(&FsChange::Upsert(p.clone())));
+        let updated = FsChange::Upsert(p.clone());
+        assert_eq!(last_about(&drain_from(&rx, &updated), &p), Some(&updated));
         write_png(&p, 3);
-        assert_eq!(drain(&rx).last(), Some(&FsChange::Upsert(p)));
+        assert_eq!(last_about(&drain_from(&rx, &updated), &p), Some(&updated));
     }
 
     /// The disk holds a decomposed name; the deleting process spells it composed, in upper case.
