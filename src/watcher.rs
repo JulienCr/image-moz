@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime};
 
-use crossbeam_channel::Sender;
+use crossbeam_channel::{Receiver, Sender};
 use notify::event::{CreateKind, RemoveKind, RenameMode};
 use notify::event::MetadataKind;
 #[cfg(target_os = "macos")]
@@ -175,9 +175,7 @@ impl FolderWatcher {
                 while !thread_stop.load(Ordering::Relaxed) {
                     std::thread::sleep(TICK);
                     stabilizer.ignored = current(&stabilizer.shared);
-                    // Only what is queued now, so that a flood still lets changes out.
-                    let queued = events.len();
-                    events.try_iter().take(queued).for_each(|batch| stabilizer.handle(batch));
+                    stabilizer.drain(&events, &thread_stop);
                     stabilizer.stabilize(&thread_stop);
                     if last_check.elapsed() >= ROOT_CHECK {
                         last_check = Instant::now();
@@ -261,6 +259,13 @@ impl Stabilizer {
                 self.rescan = true;
             }
         }
+    }
+
+    /// Handles what is queued now, so that a flood still lets changes out; `stop` cuts it short.
+    fn drain(&mut self, events: &Receiver<DebounceEventResult>, stop: &AtomicBool) {
+        let queued = events.len();
+        let wanted = events.try_iter().take(queued).take_while(|_| !stop.load(Ordering::Relaxed));
+        wanted.for_each(|batch| self.handle(batch));
     }
 
     /// Whether `path` concerns an ignored folder, in which case nothing is done about it.
@@ -405,7 +410,7 @@ impl Stabilizer {
 mod tests {
     use std::io::Write;
 
-    use crossbeam_channel::{Receiver, RecvTimeoutError};
+    use crossbeam_channel::RecvTimeoutError;
 
     use super::*;
 
@@ -453,6 +458,22 @@ mod tests {
         let p = dir.path().join("a.png");
         write_png(&p, 1);
         assert_eq!(next(&rx), FsChange::Upsert(p));
+    }
+
+    /// Dropping the watcher joins its thread on the UI thread.
+    #[test]
+    fn a_stopped_watcher_leaves_the_rest_of_a_burst_unhandled() {
+        let dir = tempfile::tempdir().unwrap();
+        let (queue, events) = crossbeam_channel::unbounded();
+        for _ in 0..3 {
+            let event = Event::new(EventKind::Create(CreateKind::File)).add_path(dir.path().join("a.png"));
+            queue.send(Ok(vec![notify_debouncer_full::DebouncedEvent::new(event, Instant::now())])).unwrap();
+        }
+        let mut stabilizer = Stabilizer::new(dir.path().to_path_buf(), false, Arc::default());
+        stabilizer.drain(&events, &AtomicBool::new(true));
+        assert!(stabilizer.pending.is_empty() && !events.is_empty());
+        stabilizer.drain(&events, &AtomicBool::new(false));
+        assert!(!stabilizer.pending.is_empty() && events.is_empty());
     }
 
     #[test]
