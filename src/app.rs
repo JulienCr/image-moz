@@ -1861,6 +1861,7 @@ impl eframe::App for ImageMozApp {
         if self.config_dirty {
             self.save_config();
         }
+        crate::media::stop_all();
     }
 }
 

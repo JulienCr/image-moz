@@ -142,7 +142,7 @@ fn own_dimensions(path: &Path) -> Result<(u32, u32), Refused> {
     })
 }
 
-fn own_frame(path: &Path) -> Read {
+pub(super) fn own_frame(path: &Path) -> Read {
     autoreleasepool(|_| {
         let asset = open(path)?;
         if asset.video.is_none() {
@@ -184,7 +184,7 @@ fn opaque(image: &CGImage) -> Option<RgbaImage> {
     Some(frame)
 }
 
-fn own_waveform(path: &Path) -> Read {
+pub(super) fn own_waveform(path: &Path) -> Read {
     autoreleasepool(|_| envelope(&open(path)?))
 }
 

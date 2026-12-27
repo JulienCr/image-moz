@@ -19,6 +19,9 @@ use windows::core::{HSTRING, PCWSTR};
 
 pub(super) use engine::{Event, run};
 
+/// Media Foundation runs in this process: nothing outlives it.
+pub(super) fn stop_all() {}
+
 use crate::system_image::ComGuard;
 
 /// The calling thread's membership of COM, with Media Foundation running.

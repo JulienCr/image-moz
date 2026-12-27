@@ -1,6 +1,7 @@
 //! Audio and video on macOS, with AVFoundation, and the user's FFmpeg for what it cannot read.
 
 mod av_player;
+mod converted;
 mod engine;
 mod ffmpeg;
 pub(super) mod reader;
@@ -13,6 +14,10 @@ pub(super) use engine::{Event, run};
 use self::ffmpeg::Tools;
 use self::reader::{Refused, UNREADABLE};
 use crate::formats::DecodeError;
+
+pub(super) fn stop_all() {
+    ffmpeg::stop_all();
+}
 
 const INSTALL_FFMPEG: &str = "Format non lu par macOS. Installez FFmpeg : `brew install ffmpeg`";
 
