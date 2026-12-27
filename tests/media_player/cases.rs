@@ -31,7 +31,8 @@ pub const ALL: &[(&str, fn())] = &[
 
 /// Nothing may ever come out of the speakers while the suite runs.
 pub(crate) const SILENT: Volume = Volume { level: 0.0, muted: true };
-const WAIT: Duration = Duration::from_secs(15);
+/// Above the 20 s a player takes to give up.
+const WAIT: Duration = Duration::from_secs(30);
 
 pub(crate) fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("media").join(name)

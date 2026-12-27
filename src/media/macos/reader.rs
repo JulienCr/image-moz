@@ -136,7 +136,10 @@ fn frame_time(duration: Duration) -> Duration {
 }
 
 fn own_dimensions(path: &Path) -> Result<(u32, u32), Refused> {
-    autoreleasepool(|_| Ok(open(path)?.video.as_deref().map_or(WAVEFORM_SIZE, displayed_size)))
+    autoreleasepool(|_| match open(path)?.video.as_deref().map_or(WAVEFORM_SIZE, displayed_size) {
+        (0, _) | (_, 0) => Err(failed("Dimensions de vidéo inconnues")),
+        size => Ok(size),
+    })
 }
 
 fn own_frame(path: &Path) -> Read {
@@ -194,8 +197,12 @@ fn envelope(asset: &Asset) -> Read {
     let mut bytes = Vec::new();
     // One pool per buffer, or a long file piles them all up.
     while autoreleasepool(|_| add_next(&output, &mut bytes, &mut peaks)) {}
-    if peaks.is_empty() && unsafe { reader.status() } == AVAssetReaderStatus::Failed {
-        return Err(Refused::Failed(unreadable()));
+    if unsafe { reader.status() } == AVAssetReaderStatus::Failed {
+        // What was read before the damage is still drawn.
+        log::warn!("sound only partly read: {:?}", unsafe { reader.error() });
+        if peaks.is_empty() {
+            return Err(Refused::Failed(unreadable()));
+        }
     }
     Ok((draw_waveform(&peaks.finish()), asset.duration()))
 }
@@ -243,8 +250,12 @@ fn add_next(output: &AVAssetReaderTrackOutput, bytes: &mut Vec<u8>, peaks: &mut 
     bytes.resize(unsafe { block.data_length() }, 0);
     let Some(start) = NonNull::new(bytes.as_mut_ptr()) else { return true };
     // SAFETY: `bytes` holds exactly the length asked for.
-    if !bytes.is_empty() && unsafe { block.copy_data_bytes(0, bytes.len(), start.cast()) } == 0 {
-        peaks.add(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
+    if bytes.is_empty() {
+        return true;
+    }
+    match unsafe { block.copy_data_bytes(0, bytes.len(), start.cast()) } {
+        0 => peaks.add(bytes.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b))),
+        status => log::warn!("a buffer of sound was not copied: error {status}"),
     }
     true
 }
@@ -254,15 +265,15 @@ pub(crate) mod fixtures {
     /// The containers this OS reads, all holding the same picture.
     pub const READ: &[&str] = &["h264_aac.mp4", "h265_aac.mov", "h264_aac.mkv", "av1_opus.webm", "vp9_opus.webm"];
     /// A file the video reader opens and finds only sound in.
-    pub const SOUND_ONLY: &str = "tone.wav";
+    pub const SOUND_ONLY: &str = "sound_only.mp4";
     pub const SOUNDS: &[&str] = &["tone.wav", "tone.mp3", "tone.ogg", "audio_only.mkv"];
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::fixture;
     use crate::media::macos::ffmpeg::tests::make;
+    use crate::media::{fixture, within};
 
     const VP9: [&str; 8] =
         ["-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"];
@@ -326,15 +337,95 @@ mod tests {
 
     #[test]
     fn a_file_rewritten_and_renamed_while_read_only_ends_the_reading() {
+        within(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("a.wav");
+            std::fs::copy(fixture("tone.wav"), &path).unwrap();
+            let asset = open(&path).ok().expect("opens");
+            let track = asset.audio.as_deref().expect("has sound");
+            let (_reader, output) = pcm_reader(&asset.asset, track).expect("reads");
+            std::fs::write(&path, b"rewritten by a render tool").unwrap();
+            std::fs::rename(&path, dir.path().join("b.wav")).unwrap();
+            let (mut bytes, mut peaks) = (Vec::new(), Peaks::default());
+            while add_next(&output, &mut bytes, &mut peaks) {}
+        });
+    }
+
+    fn dominant(image: &RgbaImage, x: u32, y: u32) -> char {
+        match image.get_pixel(x, y).0 {
+            [r, g, b, _] if r > 180 && g < 80 && b < 80 => 'r',
+            [r, g, b, _] if b > 180 && r < 80 && g < 80 => 'b',
+            [r, g, b, _] if g > 80 && r < 80 && b < 80 => 'g',
+            _ => '?',
+        }
+    }
+
+    #[test]
+    fn half_turns_three_quarter_turns_and_mirrors_are_applied() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("a.wav");
-        std::fs::copy(fixture("tone.wav"), &path).unwrap();
-        let asset = open(&path).ok().expect("opens");
-        let track = asset.audio.as_deref().expect("has sound");
-        let (_reader, output) = pcm_reader(&asset.asset, track).expect("reads");
-        std::fs::write(&path, b"rewritten by a render tool").unwrap();
-        std::fs::rename(&path, dir.path().join("b.wav")).unwrap();
-        let (mut bytes, mut peaks) = (Vec::new(), Peaks::default());
-        while add_next(&output, &mut bytes, &mut peaks) {}
+        let source = fixture("h264_aac.mp4");
+        // Stored: red on the left, blue on the right, a green band on top. Points are (x, y, colour).
+        let cases = [
+            ("-display_rotation", "180", (160, 90), [(40, 30, 'b'), (120, 30, 'r'), (80, 86, 'g')]),
+            ("-display_rotation", "90", (90, 160), [(60, 20, 'b'), (60, 140, 'r'), (4, 80, 'g')]),
+            ("-display_hflip", "", (160, 90), [(40, 60, 'b'), (120, 60, 'r'), (80, 4, 'g')]),
+        ];
+        for (option, value, size, points) in cases {
+            let path = dir.path().join(format!("turned{value}.mp4"));
+            let mut args = vec![option];
+            args.extend((!value.is_empty()).then_some(value));
+            args.extend(["-i", source.to_str().unwrap(), "-c", "copy"]);
+            make(&args, &path);
+            let (image, _) = own_frame(&path).ok().expect("macOS reads it");
+            assert_eq!((image.dimensions(), own_dimensions(&path).ok()), (size, Some(size)), "{option} {value}");
+            for (x, y, colour) in points {
+                assert_eq!(dominant(&image, x, y), colour, "{option} {value} at {x},{y}");
+            }
+        }
+    }
+
+    /// Red after two green frames, three seconds long, with the index at the front.
+    fn late_red(path: &Path) {
+        let filter = "color=c=red:s=160x90:r=30:d=3,drawbox=w=iw:h=ih:color=green:t=fill:enable='lt(n,2)',\
+                      noise=alls=12:allf=t";
+        let args = ["-f", "lavfi", "-i", filter, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-g", "90", "-bf", "0"];
+        make(&[&args[..], &["-movflags", "+faststart"]].concat(), path);
+    }
+
+    #[test]
+    fn the_picture_is_not_the_first_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.mp4");
+        late_red(&path);
+        let (image, _) = own_frame(&path).ok().expect("macOS reads it");
+        assert_eq!(dominant(&image, 80, 45), 'r');
+    }
+
+    #[test]
+    fn a_clip_cut_before_the_tenth_gives_its_first_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cut.mp4");
+        late_red(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        // The tenth is frame 9 of 90: keep the header and about four frames.
+        std::fs::write(&path, &bytes[..bytes.len() / 20]).unwrap();
+        let (image, _) = own_frame(&path).ok().expect("the first picture");
+        assert_eq!(dominant(&image, 80, 45), 'g');
+    }
+
+    #[test]
+    fn a_video_with_a_track_of_no_size_gets_it_from_ffmpeg() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sizeless.mp4");
+        let mut bytes = std::fs::read(fixture("h264_aac.mp4")).unwrap();
+        let tracks: Vec<usize> = (4..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"tkhd").collect();
+        for name in tracks {
+            // Width and height close the box.
+            let size = u32::from_be_bytes(bytes[name - 4..name].try_into().unwrap()) as usize;
+            bytes[name - 4 + size - 8..name - 4 + size].fill(0);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        assert!(matches!(own_dimensions(&path), Err(Refused::Failed(DecodeError::Media(_)))));
+        assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
     }
 }

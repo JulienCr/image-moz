@@ -46,7 +46,9 @@ fn preview_of(ctx: &Context, name: &str) -> PreviewState {
 fn preview_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
     until(what, || {
         preview.poll(ctx);
-        done(preview)
+        let done = done(preview);
+        assert!(done || preview.error.is_none(), "waiting for {what}: {:?}", preview.error);
+        done
     });
 }
 
@@ -121,6 +123,9 @@ fn an_unreadable_media_reports_a_french_error_and_drops_its_player() {
     preview.set_volume(SILENT);
     preview_until(&ctx, &mut preview, "the failure", |p| p.error.is_some());
     assert!(!preview.has_player());
+    // Windows adds an error code to its message.
+    #[cfg(target_os = "macos")]
+    assert_eq!(preview.error.as_deref(), Some("Fichier multimédia illisible ou incomplet"));
 }
 
 /// A preview drawn frame by frame in an off-screen context, with an unseen pointer driven by events.

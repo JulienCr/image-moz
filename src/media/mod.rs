@@ -22,3 +22,13 @@ pub const NOT_YET: &str = "Lecture pas encore disponible sur Mac";
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media").join(name)
 }
+
+/// Runs `f` on its own thread and fails the test instead of hanging with it.
+#[cfg(test)]
+pub(crate) fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("media call did not finish")
+}

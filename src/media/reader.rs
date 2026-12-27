@@ -30,11 +30,9 @@ pub fn waveform(path: &Path) -> Result<(RgbaImage, Option<Duration>), DecodeErro
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc;
-
     use super::backend::fixtures::{READ, SOUND_ONLY, SOUNDS};
     use super::*;
-    use crate::media::fixture;
+    use crate::media::{fixture, within};
 
     const RED: [u8; 3] = [255, 0, 0];
     const BLUE: [u8; 3] = [0, 0, 255];
@@ -43,15 +41,6 @@ mod tests {
     fn is_close(image: &RgbaImage, (x, y): (u32, u32), expected: [u8; 3]) -> bool {
         let px = image.get_pixel(x, y).0;
         px[3] == 255 && (0..3).all(|i| (i32::from(px[i]) - i32::from(expected[i])).abs() <= 60)
-    }
-
-    /// Runs `f` on its own thread and fails the test instead of hanging with it.
-    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(f());
-        });
-        rx.recv_timeout(Duration::from_secs(30)).expect("media call did not finish")
     }
 
     type Frame = (RgbaImage, Option<Duration>);
