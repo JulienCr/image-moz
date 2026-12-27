@@ -459,12 +459,12 @@ mod tests {
         std::fs::write(&path, r#"{"target_size":200}"#).unwrap();
         let mut cfg = Config::load(&path);
         assert!(cfg.ignored_folders.is_empty(), "an older config still loads");
-        assert!(cfg.add_ignored(" realp/chrome-*/ "));
-        assert!(!cfg.add_ignored("Realp/Chrome-*"));
+        assert!(cfg.add_ignored(" profiles/chrome-*/ "));
+        assert!(!cfg.add_ignored("Profiles/Chrome-*"));
         assert!(!cfg.add_ignored("  "));
         assert!(cfg.add_ignored("cache"));
         cfg.save(&path).unwrap();
-        assert_eq!(Config::load(&path).ignored_folders, ["realp/chrome-*", "cache"]);
+        assert_eq!(Config::load(&path).ignored_folders, ["profiles/chrome-*", "cache"]);
     }
 
     #[test]

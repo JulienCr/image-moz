@@ -40,14 +40,14 @@ version Windows ; les écarts sur Mac sont au §18.
 - **Dossiers ignorés** : le mode récursif n'entre pas dans les dossiers dont le
   nom correspond à un motif, et leurs changements sont sans effet.
   - La liste vaut pour tous les dossiers ouverts. `*` est le seul joker, la casse
-    est ignorée. `chrome-*` vise ce nom à toute profondeur ; `realp/chrome-*`
-    exige en plus que le dossier parent s'appelle `realp`.
+    est ignorée. `chrome-*` vise ce nom à toute profondeur ; `profiles/chrome-*`
+    exige en plus que le dossier parent s'appelle `profiles`.
   - Le dossier ouvert n'est jamais ignoré lui-même.
   - Bouton « Ignorés » (actif en mode récursif) : retirer un motif, ou en
     ajouter un avec `Entrée`.
   - Clic droit sur un en-tête de section : « Ignorer « … » » propose le dossier
     avec son parent et, si le nom finit par un suffixe après `-` ou `_`, sa
-    famille (`realp/chrome-*`, `chrome-*`).
+    famille (`profiles/chrome-*`, `chrome-*`).
 
 ## 3. Formats
 

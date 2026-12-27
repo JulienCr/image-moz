@@ -21,7 +21,7 @@ sounds yet.
 - Detachable tabs, multiple windows, session restored at launch.
 - Recursive mode, with one collapsible section per subfolder. Images show up while
   the folder is still being read, and folders can be ignored by name pattern
-  (`chrome-*`, `realp/chrome-*`) from the "Ignorés" button or a right click on a
+  (`chrome-*`, `profiles/chrome-*`) from the "Ignorés" button or a right click on a
   section header.
 - Filters by name, by type and for today's files.
 - Full-window preview with zoom, or a viewer in its own window.

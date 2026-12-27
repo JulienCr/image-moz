@@ -770,11 +770,11 @@ mod tests {
     #[test]
     fn a_path_pattern_counts_the_opened_folder_as_a_parent() {
         let d = tempfile::tempdir().unwrap();
-        let root = d.path().join("realp");
+        let root = d.path().join("profiles");
         for file in ["chrome-a/a.png", "x/chrome-a/b.png"] {
             touch(&root.join(file), 10);
         }
-        let rules = Ignored::new(&["realp/chrome-*".to_owned()]);
+        let rules = Ignored::new(&["profiles/chrome-*".to_owned()]);
         let found = scan_in_batches(&root, true, &rules, &AtomicBool::new(false), None, |_| {}).unwrap();
         assert_eq!(found.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b.png"]);
     }

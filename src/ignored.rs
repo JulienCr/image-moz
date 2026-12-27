@@ -149,14 +149,14 @@ mod tests {
 
     #[test]
     fn a_path_pattern_also_names_the_folders_above() {
-        let r = rules(&["realp/chrome-*"]);
-        for yes in ["/w/realp/chrome-a", "/w/x/realp/chrome-a", "/w/RealP/Chrome-A"] {
+        let r = rules(&["profiles/chrome-*"]);
+        for yes in ["/w/profiles/chrome-a", "/w/x/profiles/chrome-a", "/w/ProFiles/Chrome-A"] {
             assert!(r.matches(Path::new(yes)), "{yes}");
         }
-        for no in ["/w/mock/chrome-a", "/w/realp/x/chrome-a", "/w/chrome-a"] {
+        for no in ["/w/mock/chrome-a", "/w/profiles/x/chrome-a", "/w/chrome-a"] {
             assert!(!r.matches(Path::new(no)), "{no}");
         }
-        assert!(r.covers(Path::new("/w/realp"), "chrome-a/deep"), "the opened folder counts as a parent");
+        assert!(r.covers(Path::new("/w/profiles"), "chrome-a/deep"), "the opened folder counts as a parent");
         assert!(!rules(&["re*me-a"]).matches(Path::new("/re/me-a")), "`*` stays within one name");
     }
 
@@ -189,30 +189,30 @@ mod tests {
 
     #[test]
     fn typed_patterns_are_stored_without_outer_separators() {
-        assert_eq!(normalize(" /realp//chrome-*/ ").as_deref(), Some("realp/chrome-*"));
+        assert_eq!(normalize(" /profiles//chrome-*/ ").as_deref(), Some("profiles/chrome-*"));
         assert_eq!(normalize("  "), None);
         assert_eq!(normalize("/"), None);
-        assert!(same("Realp/", "realp"));
-        assert!(!same("realp", "real"));
+        assert!(same("Profiles/", "profiles"));
+        assert!(!same("profiles", "profile"));
     }
 
     #[test]
     fn a_header_offers_the_folder_with_its_parent_then_the_family_both_ways() {
-        let offers = |rel: &str| proposals(Some("realp"), rel);
-        assert_eq!(offers("chrome-aZ3"), ["realp/chrome-aZ3", "realp/chrome-*", "chrome-*"]);
+        let offers = |rel: &str| proposals(Some("profiles"), rel);
+        assert_eq!(offers("chrome-aZ3"), ["profiles/chrome-aZ3", "profiles/chrome-*", "chrome-*"]);
         assert_eq!(offers("w/tmp_user_9"), ["w/tmp_user_9", "w/tmp_user_*", "tmp_user_*"]);
-        assert_eq!(offers("shots"), ["realp/shots"]);
+        assert_eq!(offers("shots"), ["profiles/shots"]);
         assert_eq!(offers("a/cache"), ["a/cache"]);
-        assert_eq!(offers("-x"), ["realp/-x"]);
-        assert_eq!(offers("x-"), ["realp/x-"]);
+        assert_eq!(offers("-x"), ["profiles/-x"]);
+        assert_eq!(offers("x-"), ["profiles/x-"]);
         assert!(offers("").is_empty());
     }
 
     #[test]
     fn a_name_that_a_pattern_cannot_say_exactly_is_not_offered() {
-        assert!(proposals(Some("realp"), "*").is_empty());
-        assert!(proposals(Some("realp"), "a*b").is_empty());
-        assert!(proposals(Some("realp"), "a*b-1").is_empty());
+        assert!(proposals(Some("profiles"), "*").is_empty());
+        assert!(proposals(Some("profiles"), "a*b").is_empty());
+        assert!(proposals(Some("profiles"), "a*b-1").is_empty());
         // The starred parent spoils the forms that carry it, not the family alone.
         assert_eq!(proposals(Some("w"), "a*/chrome-1"), ["chrome-*"]);
         assert!(proposals(Some("w"), "cache ").is_empty());
@@ -223,8 +223,8 @@ mod tests {
 
     #[test]
     fn a_header_deep_in_a_profile_offers_the_family_of_the_profile() {
-        let offers = proposals(Some("w"), "realp/chrome-9wNBx8/Default/Cache");
-        assert_eq!(offers, ["Default/Cache", "realp/chrome-*", "chrome-*"]);
+        let offers = proposals(Some("w"), "profiles/chrome-Ab12Cd/Default/Cache");
+        assert_eq!(offers, ["Default/Cache", "profiles/chrome-*", "chrome-*"]);
         // The opened folder is never ignored: its own suffix offers nothing.
         assert_eq!(proposals(Some("chrome-opened"), "keep"), ["chrome-opened/keep"]);
         // A disk root has no name to be a parent.

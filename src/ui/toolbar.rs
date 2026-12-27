@@ -485,7 +485,7 @@ fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
         TextEdit::singleline(&mut draft)
             // Fixed: an added pattern shifts automatic ids, and the field would lose the focus.
             .id(Id::new("ignored_field"))
-            .hint_text("Nom de dossier, ex. : chrome-* ou realp/chrome-*")
+            .hint_text("Nom de dossier, ex. : chrome-* ou profiles/chrome-*")
             .desired_width(IGNORED_WIDTH - 8.0),
     );
     if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
