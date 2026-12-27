@@ -13,6 +13,7 @@ use eframe::egui::{self, Context};
 
 use crate::shortcuts;
 use crate::config::{self, Config, FolderSettings, WindowSession};
+use crate::formats::is_supported;
 use crate::geometry;
 use crate::ignored::Ignored;
 use crate::layout::{self, Dir};
@@ -87,6 +88,11 @@ fn stepped_in(ctx: &Context) -> bool {
                 _ => false,
             })
     })
+}
+
+/// A scan or the watcher would list `path`, a file directly in an open folder.
+fn can_be_listed(path: &Path) -> bool {
+    is_supported(path) && path.is_file()
 }
 
 pub fn wake(ctx: &Context) -> Arc<dyn Fn() + Send + Sync> {
@@ -311,10 +317,20 @@ impl Tab {
     }
 
     /// Selects `path` once the scan lists it; ignored when the folder is settled and lacks it.
+    /// A preview of another file is closed: the gallery, which selects, is not drawn under it.
     pub fn select_when_listed(&mut self, path: PathBuf) {
+        let listed = self.library.get(&path).map(|e| &e.path);
+        if listed.is_some() && listed == self.preview.as_ref().map(|p| &p.path) {
+            self.drop_reveal();
+            return;
+        }
+        let listed = listed.is_some();
         self.gallery.clear_filter();
         self.revealing = None;
-        if self.scan.is_some() || self.library.get(&path).is_some() {
+        if listed || can_be_listed(&path) {
+            self.preview = None;
+        }
+        if self.scan.is_some() || listed {
             self.pending_select = Some(path);
         }
     }
@@ -1275,6 +1291,62 @@ mod tests {
             }
             draw(&ctx, &mut thumbs, &mut tab, Vec::new());
             assert!(tab.revealing.is_none(), "moves: {moves}");
+        }
+    }
+
+    /// A file of `folder` that is really there, and what a scan says of it.
+    fn real_file(folder: &Path, name: &str) -> (PathBuf, Entry) {
+        let path = folder.join(name);
+        std::fs::write(&path, b"x").unwrap();
+        let entry = crate::library::make_entry(&path, String::new()).unwrap();
+        (path, entry)
+    }
+
+    #[test]
+    fn a_file_asked_for_during_a_preview_is_shown_instead() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let (shown, asked) = (real_file(&d[0], "a.png"), real_file(&d[0], "b.png"));
+        for listed_already in [true, false] {
+            let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+            let (tx, _) = hand_scan(&mut tab);
+            let mut found = vec![shown.1.clone()];
+            found.extend(listed_already.then(|| asked.1.clone()));
+            tx.send(if listed_already { Scanned::Done(Ok(found)) } else { Scanned::Found(found) }).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            tab.show_preview(&ctx, tab.position_of(&shown.0).unwrap());
+
+            tab.select_when_listed(asked.0.clone());
+            assert!(tab.preview.is_none(), "listed already: {listed_already}");
+            tab.step_preview(&ctx, 1);
+            if !listed_already {
+                tx.send(Scanned::Done(Ok(vec![asked.1.clone()]))).unwrap();
+                tab.pump(&ctx, &mut thumbs);
+            }
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            let id = tab.position_of(&asked.0);
+            assert!(id.is_some() && tab.selection.focus() == id, "listed already: {listed_already}");
+        }
+    }
+
+    #[test]
+    fn a_preview_stays_when_it_shows_what_is_asked_or_what_is_asked_cannot_come() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let (shown, entry) = real_file(&d[0], "a.png");
+        let text = d[0].join("notes.txt");
+        std::fs::write(&text, b"x").unwrap();
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Ok(vec![entry]))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+        tab.show_preview(&ctx, 0);
+        for asked in [shown.clone(), d[0].join("A.PNG"), d[0].join("gone.png"), text] {
+            tab.select_when_listed(asked.clone());
+            assert_eq!(tab.preview.as_ref().map(|p| &p.path), Some(&shown), "{asked:?}");
+            assert!(tab.pending_select.is_none(), "{asked:?}");
         }
     }
 
