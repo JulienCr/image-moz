@@ -607,6 +607,12 @@ impl Thumbs {
         }
     }
 
+    /// Takes the finished jobs not applied yet and returns how many there were.
+    #[cfg(test)]
+    pub(crate) fn drain_results(&mut self) -> usize {
+        self.backlog.drain(..).count() + self.pipeline.try_iter().len()
+    }
+
     /// Drops the texture and the disk entry of `key` so its next request renders from the source.
     fn invalidate(&mut self, key: ThumbKey) {
         self.textures.remove(key);
@@ -844,11 +850,10 @@ impl Gallery {
         self.probe_dirty = true;
     }
 
-    /// The folder is re-read: rebuild from scratch. Textures stay, they are keyed by file state.
+    /// The folder is re-read: rebuild from scratch. Listing its files again renews their thumbnails.
     pub fn reset(&mut self, thumbs: &mut Thumbs) {
         thumbs.set_wanted(self.id, Vec::new());
         thumbs.set_probe(self.id, Vec::new());
-        thumbs.pipeline.forget_all();
         self.last_wanted = None;
         self.sections_key = None;
         self.sig = None;
@@ -859,7 +864,7 @@ impl Gallery {
         self.library_changed();
     }
 
-    /// The entry is about to be modified, removed or re-read: let its thumb and dims be redone.
+    /// The entry is new, or about to be modified or removed: let its thumb and dims be redone.
     pub fn forget_entry(&mut self, thumbs: &mut Thumbs, entry: &Entry) {
         thumbs.pipeline.forget(entry.thumb_key);
         thumbs.textures.remove(entry.thumb_key);
@@ -876,6 +881,11 @@ impl Gallery {
             listed = true;
         }
         let added = library.apply(change, now);
+        if let FsChange::Upsert(path) = change
+            && let Some(entry) = library.get(path)
+        {
+            self.forget_entry(thumbs, entry);
+        }
         if let FsChange::Remove(path) = change {
             // It may have been a folder, gone with what it held.
             let under = library.remove_under(path);
@@ -895,10 +905,11 @@ impl Gallery {
     }
 
     /// Adds what a first scan has found; none of it counts as new.
-    pub fn add_entries(&mut self, library: &mut Library, entries: Vec<Entry>) {
+    pub fn add_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
         if entries.is_empty() {
             return;
         }
+        self.forget_unlisted(thumbs, library, &entries);
         library.extend(entries);
         self.library_changed();
     }
@@ -931,8 +942,19 @@ impl Gallery {
         for entry in entries.iter().filter(|e| e.arrived_at.is_some() && library.get(&e.path).is_none()) {
             self.arrivals.note(collapse_key(&entry.rel_dir));
         }
+        self.forget_unlisted(thumbs, library, &entries);
         library.replace_all(entries);
         self.library_changed();
+    }
+
+    /// A closed or overlapping tab may have had the results of files new to `library`: without
+    /// this the pipeline counts them as done, and their tiles stay blank.
+    fn forget_unlisted(&mut self, thumbs: &mut Thumbs, library: &Library, entries: &[Entry]) {
+        for new in entries {
+            if library.get(&new.path).is_none_or(|old| old.thumb_key != new.thumb_key) {
+                self.forget_entry(thumbs, new);
+            }
+        }
     }
 
     /// User refresh: failed tiles get another attempt, and model thumbnails are rendered anew

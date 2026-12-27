@@ -426,7 +426,7 @@ impl Tab {
                 self.folder_issue = None;
                 self.has_listing = true;
                 if self.scan_is_initial {
-                    self.gallery.add_entries(&mut self.library, entries);
+                    self.gallery.add_entries(thumbs, &mut self.library, entries);
                 } else {
                     let now = Instant::now();
                     let mut arrived = 0;
@@ -488,7 +488,7 @@ impl Tab {
         }
         while let Some(scan) = &self.scan {
             match scan.results.try_recv() {
-                Ok(Scanned::Found(entries)) => self.gallery.add_entries(&mut self.library, entries),
+                Ok(Scanned::Found(entries)) => self.gallery.add_entries(thumbs, &mut self.library, entries),
                 Ok(Scanned::Done(result)) => {
                     self.rescan_not_before = Instant::now() + rescan_rest(scan.started.elapsed());
                     self.scan = None;
@@ -1080,6 +1080,135 @@ mod tests {
         tab.apply_scan(&ctx, &mut thumbs, Ok(entries));
         assert_eq!(tab.library.len(), 2);
         assert_eq!(tab.library.get(&file).unwrap().unavailable.as_deref(), Some("x"));
+    }
+
+    /// A folder holding an unreadable file, and an image whose thumbnail carries a duration.
+    struct Pictures {
+        _root: tempfile::TempDir,
+        folder: PathBuf,
+        broken: PathBuf,
+        clip: PathBuf,
+    }
+
+    fn pictures() -> (Pictures, Context, Thumbs) {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("pics");
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        let (broken, clip) = (folder.join("sub/bad.png"), folder.join("sub/clip.png"));
+        std::fs::write(&broken, b"not an image").unwrap();
+        image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255])).save(&clip).unwrap();
+        let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
+        let meta = std::fs::metadata(&clip).unwrap();
+        let thumb = crate::thumbs::Thumb {
+            image: image::RgbaImage::new(40, 20),
+            orig_dims: (40, 20),
+            triangles: None,
+            duration: Some(Duration::from_secs(3)),
+        };
+        cache.put(crate::thumbs::key_for(&clip, meta.modified().unwrap(), meta.len()), &thumb).unwrap();
+        let ctx = Context::default();
+        crate::ui::theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let thumbs = Thumbs::with_cache(&ctx, cache);
+        (Pictures { _root: root, folder, broken, clip }, ctx, thumbs)
+    }
+
+    fn recursive_tab(ctx: &Context, folder: &Path) -> Tab {
+        let settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut tab = Tab::open(ctx, folder.to_path_buf(), settings, &[]);
+        mute_watcher(&mut tab);
+        tab
+    }
+
+    /// One frame of the tab: what its scan found, its gallery drawn, finished jobs applied.
+    fn frame(ctx: &Context, thumbs: &mut Thumbs, tab: &mut Tab) {
+        tab.pump(ctx, thumbs);
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+        let mut config = Config::default();
+        let _ = ctx.run_ui(raw, |ui| {
+            let view = crate::ui::gallery::View {
+                library: &tab.library,
+                thumbs: &mut *thumbs,
+                config: &mut config,
+                sort: tab.sort,
+                recursive: tab.recursive,
+                flat: tab.flat,
+                root: &tab.root,
+                selection: &tab.selection,
+                scroll_to: None,
+            };
+            tab.gallery.show(ui, view);
+        });
+        thumbs.poll(ctx, &mut [(&mut tab.library, &mut tab.gallery)]);
+    }
+
+    /// Frames until `tab` knows what its two tiles show; false after 5 s.
+    fn tiles_filled(ctx: &Context, thumbs: &mut Thumbs, tab: &mut Tab, files: &Pictures) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            frame(ctx, thumbs, tab);
+            let broken = tab.library.get(&files.broken).is_some_and(|e| e.error);
+            let clip = tab.library.get(&files.clip);
+            if broken && clip.is_some_and(|e| e.dims == Some((40, 20)) && e.duration.is_some()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_folder_opened_again_after_its_tab_closed_fills_its_tiles_again() {
+        let (files, ctx, mut thumbs) = pictures();
+        let mut tab = recursive_tab(&ctx, &files.folder);
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut tab, &files));
+        drop(tab);
+        thumbs.cancel_requests();
+
+        let mut tab = recursive_tab(&ctx, &files.folder);
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut tab, &files));
+    }
+
+    #[test]
+    fn a_second_tab_on_the_same_files_fills_its_tiles_too() {
+        let (files, ctx, mut thumbs) = pictures();
+        let mut inner = recursive_tab(&ctx, &files.folder.join("sub"));
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut inner, &files));
+        let mut outer = recursive_tab(&ctx, &files.folder);
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut outer, &files));
+    }
+
+    #[test]
+    fn a_folder_read_again_keeps_what_its_thumbnails_told() {
+        let (files, ctx, mut thumbs) = pictures();
+        let mut tab = recursive_tab(&ctx, &files.folder);
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut tab, &files));
+        let settings = FolderSettings { recursive: true, sort: tab.sort, flat: true };
+        tab.reopen(&ctx, &mut thumbs, settings);
+        mute_watcher(&mut tab);
+        assert!(tiles_filled(&ctx, &mut thumbs, &mut tab, &files));
+    }
+
+    #[test]
+    fn a_broken_file_is_not_decoded_again_once_its_tile_says_so() {
+        let (files, ctx, mut thumbs) = pictures();
+        for _ in 0..2 {
+            let mut tab = recursive_tab(&ctx, &files.folder);
+            assert!(tiles_filled(&ctx, &mut thumbs, &mut tab, &files));
+            for _ in 0..3 {
+                frame(&ctx, &mut thumbs, &mut tab);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            thumbs.drain_results();
+            for _ in 0..10 {
+                frame(&ctx, &mut thumbs, &mut tab);
+                std::thread::sleep(Duration::from_millis(10));
+                assert_eq!(thumbs.drain_results(), 0);
+            }
+        }
     }
 
     /// Cuts the real watcher off: its late events would land among the ones a test sends.
