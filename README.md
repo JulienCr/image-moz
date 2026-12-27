@@ -94,7 +94,7 @@ exceptions:
 | Action | Windows | macOS |
 |---|---|---|
 | next / previous tab | `Ctrl+Tab` / `Ctrl+Shift+Tab` | the same, with `Ctrl` |
-| viewer in its own window | `Ctrl+Space` | `Option+Space` |
+| viewer in its own window | `Ctrl+Space` | `Cmd+Enter` |
 | rescan the folder | `F5` | `F5` or `Cmd+R` |
 | orbit a 3D model | middle-button drag | drag, left or middle button |
 | pan a 3D model | `Shift` + middle-button drag | `Shift` + drag |
