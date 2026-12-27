@@ -1936,17 +1936,30 @@ mod tests {
         assert_eq!(action_for(Key::U, none, true, true), Some(PreviewAction::ToggleUp));
     }
 
+    /// The keys that open the detached viewer on this system.
+    fn detach_chord() -> (Key, Modifiers) {
+        if cfg!(target_os = "macos") { (Key::Enter, platform_cmd()) } else { (Key::Space, platform_ctrl()) }
+    }
+
     #[test]
-    fn only_a_window_preview_detaches_with_ctrl_space() {
-        let (cmd, ctrl) = (platform_cmd(), platform_ctrl());
-        let detach = if cfg!(target_os = "macos") { Modifiers::ALT } else { ctrl };
+    fn only_a_window_preview_detaches_with_its_chord() {
+        let ((key, detach), shift) = (detach_chord(), Modifiers::SHIFT);
         for media in [false, true] {
-            assert_eq!(action_for(Key::Space, detach, media, true), Some(PreviewAction::Detach));
-            assert_eq!(action_for(Key::Space, detach, media, false), None);
-            assert_eq!(action_for(Key::Space, detach | Modifiers::SHIFT, media, true), None);
+            assert_eq!(action_for(key, detach, media, true), Some(PreviewAction::Detach));
+            assert_eq!(action_for(key, detach, media, false), None);
+            assert_eq!(action_for(key, detach | shift, media, true), None);
             if cfg!(target_os = "macos") {
-                for taken in [cmd, ctrl, cmd | Modifiers::ALT] {
-                    assert_eq!(action_for(Key::Space, taken, media, true), None, "{taken:?}");
+                let (cmd, ctrl) = (platform_cmd(), platform_ctrl());
+                for (key, taken) in [
+                    (Key::Enter, Modifiers::NONE),
+                    (Key::Enter, ctrl),
+                    (Key::Enter, cmd | Modifiers::ALT),
+                    (Key::Enter, cmd | ctrl),
+                    (Key::Space, Modifiers::ALT),
+                    (Key::Space, cmd),
+                    (Key::Space, ctrl),
+                ] {
+                    assert_eq!(action_for(key, taken, media, true), None, "{taken:?} {key:?}");
                 }
             }
         }
@@ -1972,8 +1985,8 @@ mod tests {
                 field.request_focus();
             }
         });
-        let modifiers = if cfg!(target_os = "macos") { Modifiers::ALT } else { platform_ctrl() };
-        let events = vec![key_event(Key::Space, modifiers)];
+        let (key, modifiers) = detach_chord();
+        let events = vec![key_event(key, modifiers)];
         let mut found = (None, None);
         let _ = ctx.run_ui(egui::RawInput { events, modifiers, ..Default::default() }, |ui| {
             found = (gallery_keys(ui.ctx()), preview_keys(ui.ctx(), false));
@@ -1986,6 +1999,15 @@ mod tests {
     fn no_viewer_opens_while_a_field_has_the_focus() {
         assert_eq!(detach_keys(false).0, Some(KeyAction::OpenWindow));
         assert_eq!(detach_keys(true), (None, None));
+    }
+
+    #[test]
+    fn option_space_opens_nothing_in_the_gallery_on_a_mac() {
+        let alt = Modifiers::ALT;
+        let raw = egui::RawInput { events: vec![key_event(Key::Space, alt)], modifiers: alt, ..Default::default() };
+        let mut action = None;
+        let _ = Context::default().run_ui(raw, |ui| action = gallery_keys(ui.ctx()));
+        assert_eq!(action, None);
     }
 
     #[test]

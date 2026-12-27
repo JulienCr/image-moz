@@ -30,12 +30,13 @@ pub fn fresh_press(input: &InputState, key: Key) -> bool {
     input.events.iter().any(|e| matches!(e, Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key))
 }
 
-/// Takes the key press that opens the detached viewer: `Option+Espace` on a Mac, `Ctrl+Espace` elsewhere.
+/// Takes the key press that opens the detached viewer: `Cmd+Entrée` on a Mac, `Ctrl+Espace` elsewhere.
 pub fn take_detach(i: &mut InputState) -> bool {
     let m = i.modifiers;
-    let chord = if MAC { m.alt && !m.command } else { m.command && !m.alt };
-    let fresh = fresh_press(i, Key::Space);
-    chord && !m.shift && i.consume_key(m, Key::Space) && fresh
+    let (key, chord) =
+        if MAC { (Key::Enter, m.command && !m.alt && !m.ctrl) } else { (Key::Space, m.command && !m.alt) };
+    let fresh = fresh_press(i, key);
+    chord && !m.shift && i.consume_key(m, key) && fresh
 }
 
 /// `F5`, and `Cmd+R` on a Mac.

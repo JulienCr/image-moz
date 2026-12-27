@@ -161,7 +161,7 @@ compte.
 | `Ctrl+C` | copie **les fichiers** sélectionnés (format fichier, collable dans l'Explorateur) **et** le **bitmap** de l'image focus (collable dans Discord, Claude, etc.), sur le même presse-papier |
 | `Ctrl+Alt+C` | copie le ou les chemins absolus, un par ligne |
 | `Espace` | aperçu plein cadre (lecture d'un média, §17) |
-| `Ctrl+Espace` | visualiseur dans une fenêtre à part (§9) |
+| `Ctrl+Espace` (Mac : `Cmd+Entrée`) | visualiseur dans une fenêtre à part (§9) |
 | glisser une tuile | copie le fichier original (ou la sélection si la tuile en fait partie) vers une autre application |
 | `P` | épingle / désépingle |
 | `1` `2` `3` | grille / justified / bento |
@@ -183,7 +183,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 
 ### Visualiseur détaché
 
-- `Ctrl+Espace` (depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
+- `Ctrl+Espace` (sur Mac, `Cmd+Entrée` ; depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
   fenêtre, indépendante, avec les commandes de l'aperçu ; `Échap` ou `Espace` la
   ferme.
 - Ses flèches parcourent la liste de la grille telle qu'elle était à l'ouverture.
