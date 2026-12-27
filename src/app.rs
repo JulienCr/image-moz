@@ -318,7 +318,7 @@ pub struct ImageMozApp {
     scale: f32,
     /// Desktop units per point of the root window, for placing it after another window replaced it.
     root_scale: f32,
-    /// Windows whose title bar close button was pressed this frame.
+    /// Windows asked to close, possibly by a `logic` pass; emptied by `end_frame`.
     closing: Vec<WindowId>,
     open_requested: bool,
     toast: Option<Toast>,
@@ -901,7 +901,6 @@ impl ImageMozApp {
     }
 
     fn begin_frame(&mut self, ctx: &Context) {
-        self.closing.clear();
         for window in self.windows.iter_mut() {
             window.geometry = None;
         }
@@ -2208,6 +2207,24 @@ mod tests {
         let shown = app.open_asked(&ctx, OpenTarget::from_path(&folders[0]));
         assert_eq!((shown, app.windows.last_active()), (ROOT, ROOT));
         assert_eq!(app.restore_focus.map(|(want, _)| want), Some(ROOT));
+    }
+
+    #[test]
+    fn a_window_closed_while_none_is_drawn_closes_once_with_the_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_scratchpads();
+        let [closed, kept] = [(); 2].map(|_| {
+            let mut state = WindowState::default();
+            state.open_scratchpads();
+            app.windows.add(state, None)
+        });
+        // What two `logic` passes leave behind, each having seen the same request.
+        app.closing = vec![closed, closed];
+        app.begin_frame(&ctx);
+        app.end_frame(&ctx);
+        assert_eq!(app.windows.ids(), [ROOT, kept]);
     }
 
     #[test]
