@@ -102,16 +102,29 @@ fn render(path: &Path) -> Option<RgbaImage> {
     }
     // Not the thumbnail call: it may hand back the embedded thumbnail, which has lost its alpha.
     let image = unsafe { primary.source.image_at_index(primary.index, None) }?;
+    to_rgba(&image, (width, height), primary.stored, primary.transform())
+}
+
+/// `image`, `stored` pixels large, mapped by `transform` into a straight sRGB RGBA8 image of `size`.
+pub(crate) fn to_rgba(
+    image: &CGImage,
+    (width, height): (u32, u32),
+    stored: (u32, u32),
+    transform: CGAffineTransform,
+) -> Option<RgbaImage> {
+    if u64::from(width) * u64::from(height) > MAX_PIXELS {
+        return None;
+    }
     let mut raw = vec![0u8; width as usize * height as usize * 4];
     let space = CGColorSpace::with_name(Some(unsafe { kCGColorSpaceSRGB }))?;
     let context = bitmap_context(&mut raw, width, height, &space)?;
-    CGContext::concat_ctm(Some(&context), primary.transform());
-    let (w, h) = primary.stored;
+    CGContext::concat_ctm(Some(&context), transform);
+    let (w, h) = stored;
     let area = CGRect::new(CGPoint::ZERO, CGSize::new(w.into(), h.into()));
     let drawn = draw_checked(
         &mut raw,
-        |_| CGContext::draw_image(Some(&context), area, Some(&image)),
-        || CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref()).is_some(),
+        |_| CGContext::draw_image(Some(&context), area, Some(image)),
+        || CGDataProvider::data(CGImage::data_provider(Some(image)).as_deref()).is_some(),
     );
     drop(context);
     if !drawn {

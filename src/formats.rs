@@ -356,12 +356,10 @@ mod tests {
         assert_eq!(kind(Path::new("a.ogg")), Some(MediaKind::Audio));
     }
 
-    #[cfg(windows)]
     fn media_fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media").join(name)
     }
 
-    #[cfg(windows)]
     #[test]
     fn decode_video_returns_a_frame_and_the_duration() {
         let path = media_fixture("h264_aac.mp4");
@@ -375,7 +373,6 @@ mod tests {
         assert_eq!(decoded.triangles, None);
     }
 
-    #[cfg(windows)]
     #[test]
     fn decode_audio_returns_a_waveform_and_dimensions_skip_reading() {
         assert_eq!(dimensions(Path::new("missing.mp3")).unwrap(), media::WAVEFORM_SIZE);
@@ -384,7 +381,6 @@ mod tests {
         assert!(decoded.duration.is_some());
     }
 
-    #[cfg(windows)]
     #[test]
     fn corrupt_video_is_a_media_error_in_french() {
         let dir = tempfile::tempdir().unwrap();
