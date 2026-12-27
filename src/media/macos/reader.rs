@@ -29,6 +29,7 @@ use crate::media::peaks::{Peaks, WAVEFORM_SIZE, draw_waveform};
 use crate::system_image::to_rgba;
 
 const FRAME_TIME_CAP: Duration = Duration::from_secs(3);
+pub(super) const UNREADABLE: &str = "Fichier multimédia illisible ou incomplet";
 /// `kAudioFormatLinearPCM`.
 const LINEAR_PCM: u32 = u32::from_be_bytes(*b"lpcm");
 
@@ -51,7 +52,7 @@ impl From<Refused> for DecodeError {
 }
 
 fn unreadable() -> DecodeError {
-    DecodeError::Media("Fichier multimédia illisible ou incomplet".into())
+    DecodeError::Media(UNREADABLE.into())
 }
 
 fn failed(message: &str) -> Refused {
@@ -128,8 +129,8 @@ pub fn video_frame(path: &Path) -> Read {
     })
 }
 
-fn time(at: Duration) -> CMTime {
-    unsafe { CMTime::new(at.as_micros() as i64, 1_000_000) }
+pub(super) fn time(at: Duration) -> CMTime {
+    unsafe { CMTime::new(i64::try_from(at.as_micros()).unwrap_or(i64::MAX), 1_000_000) }
 }
 
 /// The synchronous call: deprecated, but it needs neither a block nor a run loop.

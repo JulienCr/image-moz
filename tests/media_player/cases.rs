@@ -33,14 +33,14 @@ pub const ALL: &[(&str, fn())] = &[
 ];
 
 /// Nothing may ever come out of the speakers while the suite runs.
-const SILENT: Volume = Volume { level: 0.0, muted: true };
+pub(crate) const SILENT: Volume = Volume { level: 0.0, muted: true };
 const WAIT: Duration = Duration::from_secs(15);
 
-fn fixture(name: &str) -> PathBuf {
+pub(crate) fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("media").join(name)
 }
 
-fn open(path: &Path, autoplay: bool) -> (Player, Arc<AtomicUsize>) {
+pub(crate) fn open(path: &Path, autoplay: bool) -> (Player, Arc<AtomicUsize>) {
     let wakes = Arc::new(AtomicUsize::new(0));
     let counter = wakes.clone();
     let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -49,7 +49,7 @@ fn open(path: &Path, autoplay: bool) -> (Player, Arc<AtomicUsize>) {
     (Player::open(path, SILENT, autoplay, wake), wakes)
 }
 
-fn until(what: &str, mut done: impl FnMut() -> bool) {
+pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
     let start = Instant::now();
     while !done() {
         assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
@@ -57,7 +57,7 @@ fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn ready(player: &Player) {
+pub(crate) fn ready(player: &Player) {
     until("the player to be ready", || {
         match player.status().phase {
             Phase::Failed(message) => panic!("failed: {message}"),
@@ -67,7 +67,7 @@ fn ready(player: &Player) {
 }
 
 /// Newest frame once one arrives that satisfies `accept`.
-fn frame_where(player: &Player, accept: impl Fn(&ColorImage) -> bool) -> ColorImage {
+pub(crate) fn frame_where(player: &Player, accept: impl Fn(&ColorImage) -> bool) -> ColorImage {
     let mut found = None;
     until("a matching frame", || {
         found = player.take_frame().filter(|f| accept(f));
@@ -76,12 +76,12 @@ fn frame_where(player: &Player, accept: impl Fn(&ColorImage) -> bool) -> ColorIm
     found.unwrap()
 }
 
-fn rgb(frame: &ColorImage, x: usize, y: usize) -> [u8; 3] {
+pub(crate) fn rgb(frame: &ColorImage, x: usize, y: usize) -> [u8; 3] {
     let c = frame.pixels[y * frame.size[0] + x];
     [c.r(), c.g(), c.b()]
 }
 
-fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
+pub(crate) fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
     (0..3).all(|i| actual[i].abs_diff(expected[i]) <= 60)
 }
 
@@ -275,13 +275,13 @@ fn dropping_ends_the_thread_at_any_stage() {
 }
 
 /// A preview of a fixture, muted before the first poll, which is what starts its player.
-fn preview_of(ctx: &Context, name: &str) -> PreviewState {
+pub(crate) fn preview_of(ctx: &Context, name: &str) -> PreviewState {
     let mut preview = PreviewState::open(ctx, 0, fixture(name), None);
     preview.set_volume(SILENT);
     preview
 }
 
-fn preview_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
+pub(crate) fn preview_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
     until(what, || {
         preview.poll(ctx);
         if let Some(error) = &preview.error {
@@ -291,7 +291,7 @@ fn preview_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: im
     });
 }
 
-fn is_ready(preview: &PreviewState) -> bool {
+pub(crate) fn is_ready(preview: &PreviewState) -> bool {
     preview.status().is_some_and(|s| s.phase == Phase::Ready)
 }
 
@@ -310,16 +310,15 @@ fn preview_reload_restarts_the_file() {
     preview.pause();
     preview_until(&ctx, &mut preview, "the player", is_ready);
     preview.seek_to(Duration::from_millis(800));
-    preview_until(&ctx, &mut preview, "the seek", |p| {
-        p.status().is_some_and(|s| s.position >= Duration::from_millis(700))
-    });
+    preview.poll(&ctx);
+    assert_eq!(preview.status().unwrap().position, Duration::from_millis(800), "where a reload leaves from");
 
     preview.reload(&ctx);
     assert!(preview.image.is_some(), "what is on screen stays until the new content arrives");
     preview_until(&ctx, &mut preview, "the new player", is_ready);
     assert_eq!(preview.is_playing(), Some(false), "a paused media stays paused");
-    let position = preview.status().map(|s| s.position);
-    assert!(position < Some(Duration::from_millis(100)), "from the beginning: {position:?}");
+    let position = preview.status().unwrap().position;
+    assert!(position < Duration::from_millis(100), "from the beginning: {position:?}");
 
     preview.toggle_play();
     preview.reload(&ctx);

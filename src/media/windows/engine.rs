@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::Sender;
 use eframe::egui::{Color32, ColorImage};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -27,13 +27,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BSTR, implement};
 
 use super::{MfSession, open_byte_stream, reader};
-use crate::media::player::{Job, Msg, Phase, Shared, Volume, fail};
+use crate::media::player::{
+    self, AUDIO_POLL, Engine, Job, LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE, Msg, Phase, Shared, Volume, fail,
+};
 
-const VIDEO_POLL: Duration = Duration::from_millis(4);
-const AUDIO_POLL: Duration = Duration::from_millis(40);
-const IDLE_POLL: Duration = Duration::from_millis(250);
-const RETRY_POLL: Duration = Duration::from_millis(20);
-const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// A seek whose completion event never came is considered done after this long.
 const SEEK_SETTLE: Duration = Duration::from_millis(250);
 
@@ -51,19 +48,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 pub(in crate::media) fn run(job: Job) {
-    let (shared, wake) = (job.shared.clone(), job.wake.clone());
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match Worker::start(&job) {
-        Ok(worker) => worker.serve(&job.rx),
-        Err(message) => {
-            fail(&shared, &wake, message);
-            // Keep draining until the player is dropped, so that commands never pile up.
-            while !matches!(job.rx.recv(), Ok(Msg::Close) | Err(_)) {}
-        }
-    }));
-    if outcome.is_err() {
-        log::error!("media player thread panicked on {}", job.path.display());
-        fail(&shared, &wake, "La lecture a échoué de façon inattendue".into());
-    }
+    player::run(job, Worker::start);
 }
 
 struct Worker {
@@ -159,72 +144,6 @@ impl Worker {
         Ok(worker)
     }
 
-    fn serve(mut self, rx: &Receiver<Msg>) {
-        loop {
-            let first = match rx.recv_timeout(self.poll_interval()) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            if let Some(first) = first {
-                let mut batch = vec![first];
-                batch.extend(rx.try_iter());
-                if !self.handle(batch) {
-                    break;
-                }
-            }
-            self.tick();
-        }
-    }
-
-    fn poll_interval(&self) -> Duration {
-        if self.failed {
-            IDLE_POLL
-        } else if !self.ready || self.rescale || self.shared.state().pending_seek.is_some() {
-            RETRY_POLL
-        } else if self.want_play && self.has_video {
-            VIDEO_POLL
-        } else if self.want_play {
-            AUDIO_POLL
-        } else {
-            IDLE_POLL
-        }
-    }
-
-    /// Applies a batch of commands in order; a burst of seeks collapses to the newest.
-    fn handle(&mut self, batch: Vec<Msg>) -> bool {
-        if batch.iter().any(|m| matches!(m, Msg::Close)) {
-            return false;
-        }
-        let (mut seek, mut target) = (None, None);
-        for msg in batch {
-            match msg {
-                Msg::Seek(to) => seek = Some(to),
-                Msg::Target(size) => target = Some(size),
-                Msg::Volume(volume) => self.apply_volume(volume),
-                other => {
-                    if let Some(to) = seek.take() {
-                        self.seek(to);
-                    }
-                    match other {
-                        Msg::Play => self.play(),
-                        Msg::Pause => self.pause(),
-                        Msg::Event((event, p1, p2)) => self.on_event(event, p1, p2),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if let Some(to) = seek {
-            self.seek(to);
-        }
-        if let Some(size) = target {
-            self.target = Some(size);
-            self.update_output();
-        }
-        true
-    }
-
     fn apply_volume(&self, volume: Volume) {
         unsafe {
             let _ = self.engine.SetVolume(f64::from(volume.level.clamp(0.0, 1.0)));
@@ -232,38 +151,7 @@ impl Worker {
         }
     }
 
-    fn play(&mut self) {
-        self.want_play = true;
-        if !self.ready || self.failed {
-            return;
-        }
-        unsafe {
-            let _ = self.engine.Play();
-        }
-    }
-
-    fn pause(&mut self) {
-        self.want_play = false;
-        if self.ready && !self.failed {
-            unsafe {
-                let _ = self.engine.Pause();
-            }
-        }
-    }
-
-    fn seek(&mut self, to: Duration) {
-        if !self.ready || self.failed {
-            self.deferred_seek = Some(to);
-            return;
-        }
-        let duration = duration_of(unsafe { self.engine.GetDuration() });
-        let to = if duration.is_zero() { to } else { to.min(duration) };
-        let _ = unsafe { self.engine.SetCurrentTime(secs(to)) };
-        self.applied_seq = self.shared.state().seek_seq;
-        self.applied_at = Instant::now();
-    }
-
-    fn on_event(&mut self, event: u32, p1: usize, p2: u32) {
+    fn handle_event(&mut self, event: u32, p1: usize, p2: u32) {
         if self.failed {
             return;
         }
@@ -277,7 +165,7 @@ impl Worker {
         } else if is(MF_MEDIA_ENGINE_EVENT_SEEKED) {
             self.finish_seek();
         } else if is(MF_MEDIA_ENGINE_EVENT_ENDED) {
-            self.on_ended();
+            player::reach_end(self, &self.shared.clone(), &self.wake.clone());
         }
     }
 
@@ -338,35 +226,11 @@ impl Worker {
         (self.wake)();
     }
 
-    fn on_ended(&mut self) {
-        // A seek requested just before the end wins: playback goes on from there.
-        if self.shared.state().pending_seek.is_some() {
-            if self.want_play {
-                self.play();
-            }
-            return;
-        }
-        // Otherwise the engine would resume by itself on the next seek.
-        self.pause();
-        {
-            let mut state = self.shared.state();
-            state.status.playing = false;
-            state.status.ended = true;
-            state.status.position = state.status.duration;
-        }
-        (self.wake)();
-    }
-
-    /// Output size: the native size, shrunk to fit the target while keeping the aspect ratio.
     fn update_output(&mut self) {
-        let (nw, nh) = self.native;
-        if nw == 0 || nh == 0 {
+        if self.native.0 == 0 || self.native.1 == 0 {
             return;
         }
-        let scale = self
-            .target
-            .map_or(1.0, |(tw, th)| (f64::from(tw) / f64::from(nw)).min(f64::from(th) / f64::from(nh)).min(1.0));
-        let out = (((f64::from(nw) * scale).round() as u32).max(1), ((f64::from(nh) * scale).round() as u32).max(1));
+        let out = player::output_size(self.native, self.target);
         if out != self.out || self.bitmap.is_none() {
             self.out = out;
             self.bitmap = unsafe {
@@ -374,37 +238,6 @@ impl Worker {
             }
             .ok();
             self.rescale = true;
-        }
-    }
-
-    fn tick(&mut self) {
-        if self.failed {
-            return;
-        }
-        if !self.ready {
-            if self.started.elapsed() > LOAD_TIMEOUT {
-                self.failed = true;
-                unsafe {
-                    let _ = self.engine.Shutdown();
-                }
-                fail(&self.shared, &self.wake, "Le chargement du fichier prend trop de temps".into());
-            }
-            return;
-        }
-        self.settle_seek();
-        let position = duration_of(unsafe { self.engine.GetCurrentTime() });
-        {
-            let mut state = self.shared.state();
-            if state.pending_seek.is_none() && !state.status.ended {
-                let duration = state.status.duration;
-                state.status.position = if duration.is_zero() { position } else { position.min(duration) };
-            }
-        }
-        if self.has_video {
-            self.pump_frame();
-        } else if self.want_play && self.last_wake.elapsed() >= AUDIO_POLL {
-            self.last_wake = Instant::now();
-            (self.wake)();
         }
     }
 
@@ -450,11 +283,90 @@ impl Worker {
             .iter()
             .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
             .collect();
-        *self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ColorImage::new([w as usize, h as usize], pixels));
+        self.shared.put_frame(ColorImage::new([w as usize, h as usize], pixels));
         self.last_wake = Instant::now();
         (self.wake)();
         true
+    }
+}
+
+impl Engine for Worker {
+    fn poll_interval(&self) -> Duration {
+        let busy = !self.ready || self.rescale || self.shared.state().pending_seek.is_some();
+        player::poll_interval(self.failed, busy, self.want_play, self.has_video)
+    }
+
+    fn play(&mut self) {
+        self.want_play = true;
+        if !self.ready || self.failed {
+            return;
+        }
+        unsafe {
+            let _ = self.engine.Play();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.want_play = false;
+        if self.ready && !self.failed {
+            unsafe {
+                let _ = self.engine.Pause();
+            }
+        }
+    }
+
+    fn wants_play(&self) -> bool {
+        self.want_play
+    }
+
+    fn seek(&mut self, to: Duration) {
+        if !self.ready || self.failed {
+            self.deferred_seek = Some(to);
+            return;
+        }
+        let duration = duration_of(unsafe { self.engine.GetDuration() });
+        let to = if duration.is_zero() { to } else { to.min(duration) };
+        let _ = unsafe { self.engine.SetCurrentTime(secs(to)) };
+        self.applied_seq = self.shared.state().seek_seq;
+        self.applied_at = Instant::now();
+    }
+
+    fn set_volume(&mut self, volume: Volume) {
+        self.apply_volume(volume);
+    }
+
+    fn set_target(&mut self, size: (u32, u32)) {
+        self.target = Some(size);
+        self.update_output();
+    }
+
+    fn on_event(&mut self, (event, p1, p2): Event) {
+        self.handle_event(event, p1, p2);
+    }
+
+    fn tick(&mut self) {
+        if self.failed {
+            return;
+        }
+        if !self.ready {
+            if self.started.elapsed() > LOAD_TIMEOUT {
+                self.failed = true;
+                unsafe {
+                    let _ = self.engine.Shutdown();
+                }
+                fail(&self.shared, &self.wake, LOAD_TIMEOUT_MESSAGE.into());
+            }
+            return;
+        }
+        self.settle_seek();
+        let position = duration_of(unsafe { self.engine.GetCurrentTime() });
+        self.shared.follow_position(position);
+        if self.has_video {
+            self.pump_frame();
+        } else if self.want_play && self.last_wake.elapsed() >= AUDIO_POLL {
+            self.last_wake = Instant::now();
+            (self.wake)();
+        }
     }
 }
 

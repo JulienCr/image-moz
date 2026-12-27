@@ -47,9 +47,10 @@ objc2-image-io = { version = "0.3.2", default-features = false, features = ["std
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSAppleEventDescriptor", "NSAppleEventManager", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSNotification", "NSOperation", "NSProcessInfo", "NSString", "NSURL", "NSValue", "block2"] }
 raw-window-handle = "0.6.2"
 unicode-normalization = "0.1.26"
-objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "std"] }
+objc2-av-foundation = { version = "0.3.2", default-features = false, features = ["AVAsset", "AVAssetImageGenerator", "AVAssetReader", "AVAssetReaderOutput", "AVAssetTrack", "AVMediaFormat", "AVPlayer", "AVPlayerItem", "AVPlayerItemOutput", "block2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media", "objc2-core-video", "std"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["CMBlockBuffer", "CMSampleBuffer", "CMTime", "std"] }
 objc2-avf-audio = { version = "0.3.2", default-features = false, features = ["AVAudioSettings", "std"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn"] }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 objc2-image-io = { version = "0.3.2", default-features = false, features = ["CGImageDestination"] }

@@ -31,3 +31,5 @@ run -f lavfi -i "$A" -c:a pcm_s16le tone.wav
 run -f lavfi -i "$A" -c:a libmp3lame -b:a 24k tone.mp3
 run -f lavfi -i "$A" -c:a libvorbis -q:a 0 tone.ogg
 run -i tone.wav -c:a libopus -b:a 16k audio_only.mkv
+# A video container without any picture, in a container macOS reads.
+run -f lavfi -i "$A" -c:a aac -b:a 24k sound_only.mp4

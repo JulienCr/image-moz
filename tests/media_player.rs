@@ -3,6 +3,9 @@
 
 #[path = "media_player/cases.rs"]
 mod cases;
+#[cfg(target_os = "macos")]
+#[path = "media_player/macos.rs"]
+mod macos;
 
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -19,7 +22,11 @@ fn main() {
     if cfg!(target_os = "macos") {
         args.test_threads = Some(1);
     }
-    let trials = cases::ALL.iter().map(|&(name, case)| {
+    #[cfg(target_os = "macos")]
+    let all = cases::ALL.iter().chain(macos::ALL);
+    #[cfg(not(target_os = "macos"))]
+    let all = cases::ALL.iter();
+    let trials = all.map(|&(name, case)| {
         Trial::test(name, move || {
             bounded(name, case);
             Ok(())

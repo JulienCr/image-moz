@@ -1,7 +1,6 @@
 //! Audio and video: a common front over one playback and decoding backend per OS.
 
 pub mod peaks;
-#[cfg_attr(target_os = "macos", expect(dead_code, reason = "no playback on macOS yet"))]
 pub mod player;
 pub mod reader;
 
