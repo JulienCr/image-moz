@@ -108,15 +108,32 @@ fn render(path: &Path) -> Option<RgbaImage> {
     CGContext::concat_ctm(Some(&context), primary.transform());
     let (w, h) = primary.stored;
     let area = CGRect::new(CGPoint::ZERO, CGSize::new(w.into(), h.into()));
-    CGContext::draw_image(Some(&context), area, Some(&image));
+    let drawn = draw_checked(
+        &mut raw,
+        |_| CGContext::draw_image(Some(&context), area, Some(&image)),
+        || CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref()).is_some(),
+    );
     drop(context);
-    // A truncated file yields an image that draws nothing. Asking for its bytes tells it from a
-    // transparent one, but decodes a second time: only ask when nothing was drawn.
-    if raw.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
-        CGDataProvider::data(CGImage::data_provider(Some(&image)).as_deref())?;
+    if !drawn {
+        return None;
     }
     unpremultiply(&mut raw);
     RgbaImage::from_raw(width, height, raw)
+}
+
+/// Runs `draw` on `raw`; false for a truncated file, which draws nothing and has no bytes to `read`.
+/// Under load a sound file can draw nothing too: once its bytes are read, a second draw gets them.
+fn draw_checked(raw: &mut [u8], mut draw: impl FnMut(&mut [u8]), read: impl FnOnce() -> bool) -> bool {
+    draw(raw);
+    // Reading decodes a second time: only when nothing was drawn.
+    if raw.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0) {
+        return true;
+    }
+    let readable = read();
+    if readable {
+        draw(raw);
+    }
+    readable
 }
 
 fn unpremultiply(raw: &mut [u8]) {
@@ -241,6 +258,22 @@ mod tests {
             write_heic(&path, (64, 32), srgb, orientation, |_, _| [128, 0, 0, 128]);
             assert_close(decode(&path, Codec::Heif).unwrap().get_pixel(10, 10), [255, 0, 0, 128], 6);
         }
+    }
+
+    /// Seen under load: ImageIO drew nothing from a sound file, whose bytes then read fine.
+    #[test]
+    fn a_draw_that_left_nothing_is_run_again_once_the_bytes_are_read() {
+        let mut raw = [0u8; 8];
+        let mut draws = 0;
+        let draw = |raw: &mut [u8]| {
+            draws += 1;
+            if draws == 2 {
+                raw.fill(255);
+            }
+        };
+        assert!(draw_checked(&mut raw, draw, || true));
+        assert_eq!(raw, [255; 8]);
+        assert!(!draw_checked(&mut [0; 8], |_| {}, || false), "a truncated file has no bytes");
     }
 
     #[test]
