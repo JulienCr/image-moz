@@ -971,6 +971,8 @@ impl ImageMozApp {
             Some(TabShortcut::Scratchpads) => self.open_scratchpads_tab(ctx),
             Some(TabShortcut::CloseActive) => self.close_tab(ctx, self.windows.state(self.cur).active),
             Some(TabShortcut::Cycle(delta)) => {
+                // Without `Cmd`, egui reads `Ctrl+Maj+Tab` as `Maj+Tab` and moves its focus too.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 self.windows.state_mut(self.cur).cycle(delta);
                 ctx.request_repaint();
             }
@@ -2225,6 +2227,63 @@ mod tests {
         app.begin_frame(&ctx);
         app.end_frame(&ctx);
         assert_eq!(app.windows.ids(), [ROOT, kept]);
+    }
+
+    #[test]
+    fn switching_tabs_leaves_the_keyboard_focus_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["a", "b"].map(|name| dir.path().join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("x.png"), b"x").unwrap();
+        }
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut app = app_in(&ctx, dir.path());
+        for folder in &folders {
+            app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folder.clone());
+        }
+        let frame = |app: &mut ImageMozApp, events: Vec<egui::Event>, modifiers| {
+            app.pump(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0)));
+            let raw = egui::RawInput { events, modifiers, screen_rect, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| app.show_window(ui, ROOT));
+        };
+        let press = |app: &mut ImageMozApp, key, modifiers| {
+            frame(app, vec![key_event(key, modifiers)], modifiers);
+            let mut release = key_event(key, modifiers);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            frame(app, vec![release], modifiers);
+            frame(app, Vec::new(), Modifiers::NONE);
+        };
+        while app.windows.state(ROOT).tabs.iter().any(|t| t.is_scanning()) {
+            frame(&mut app, Vec::new(), Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&mut app, Vec::new(), Modifiers::NONE);
+
+        let forward = if cfg!(target_os = "macos") { platform_ctrl() } else { platform_cmd() };
+        let back = forward | Modifiers::SHIFT;
+        for switches in [&[forward, back][..], &[back], &[back, back], &[forward, forward]] {
+            for &modifiers in switches {
+                press(&mut app, Key::Tab, modifiers);
+                assert_eq!(ctx.memory(|m| m.focused()), None, "{switches:?}");
+            }
+        }
+        press(&mut app, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(app.windows.state(ROOT).active_tab().unwrap().selection.focus(), Some(0));
+
+        // A focused widget keeps the focus, and Tab alone still walks on from it.
+        press(&mut app, Key::Tab, Modifiers::NONE);
+        let first = ctx.memory(|m| m.focused());
+        assert!(first.is_some());
+        press(&mut app, Key::Tab, back);
+        assert_eq!(ctx.memory(|m| m.focused()), first);
+        press(&mut app, Key::Tab, Modifiers::NONE);
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|id| Some(id) != first));
     }
 
     #[test]
