@@ -99,7 +99,6 @@ exceptions:
 | orbit a 3D model | middle-button drag | drag, left or middle button |
 | pan a 3D model | `Shift` + middle-button drag | `Shift` + drag |
 
-
 | Input | Action |
 |---|---|
 | `Space` | full-window preview, or play / pause |
