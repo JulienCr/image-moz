@@ -480,7 +480,9 @@ fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
     });
     let mut changed = removed.map(|i| config.ignored_folders.remove(i)).is_some();
     let id = Id::new("ignored_draft");
-    let mut draft: String = ui.data_mut(|d| d.get_temp(id)).unwrap_or_default();
+    // What was refused the last time the popup was open would be completed by the next typing.
+    let kept = if just_opened { None } else { ui.data_mut(|d| d.get_temp(id)) };
+    let mut draft: String = kept.unwrap_or_default();
     let field = ui.add(
         TextEdit::singleline(&mut draft)
             // Fixed: an added pattern shifts automatic ids, and the field would lose the focus.
@@ -722,6 +724,57 @@ mod tests {
         frame(second, true);
         frame(second, false);
         assert!(frame(second, false), "the field has the focus there as well");
+    }
+
+    #[test]
+    fn a_refused_pattern_does_not_outlive_the_popup_it_was_typed_in() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        config.add_ignored("cache");
+        let mut settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut frame = |events: Vec<eframe::egui::Event>| {
+            let raw = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                show(ui, &mut config, &mut settings, &mut String::new(), true);
+            });
+            config.ignored_folders.clone()
+        };
+        let key = |key| eframe::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let typed = |text: &str| eframe::egui::Event::Text(text.to_owned());
+        let open = |frame: &mut dyn FnMut(Vec<eframe::egui::Event>) -> Vec<String>| {
+            open_ignored(&ctx);
+            frame(Vec::new());
+            frame(Vec::new());
+        };
+        frame(Vec::new());
+        open(&mut frame);
+        // A duplicate is refused and stays, to be corrected.
+        frame(vec![typed("cache")]);
+        frame(vec![key(Key::Enter)]);
+        frame(vec![typed("-2")]);
+        frame(vec![key(Key::Enter)]);
+        assert_eq!(frame(Vec::new()), ["cache", "cache-2"]);
+        frame(vec![typed("cache")]);
+        frame(vec![key(Key::Enter)]);
+        frame(vec![key(Key::Escape)]);
+        frame(Vec::new());
+        frame(Vec::new());
+
+        open(&mut frame);
+        frame(vec![typed("tmp")]);
+        frame(vec![key(Key::Enter)]);
+        assert_eq!(frame(Vec::new()), ["cache", "cache-2", "tmp"]);
     }
 
     #[test]
