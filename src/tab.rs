@@ -316,7 +316,7 @@ impl Tab {
         self.gallery.retry_failed(thumbs, &mut self.library);
     }
 
-    /// Selects `path` once the scan lists it; ignored when the folder is settled and lacks it.
+    /// Selects `path` once the scan or the watcher lists it; ignored when neither can.
     /// A preview of another file is closed: the gallery, which selects, is not drawn under it.
     pub fn select_when_listed(&mut self, path: PathBuf) {
         let listed = self.library.get(&path).map(|e| &e.path);
@@ -330,9 +330,14 @@ impl Tab {
         if listed || can_be_listed(&path) {
             self.preview = None;
         }
-        if self.scan.is_some() || listed {
+        if self.scan.is_some() || listed || self.awaits(&path) {
             self.pending_select = Some(path);
         }
+    }
+
+    /// Whether the watcher is still to list `path`; without one, nothing will.
+    fn awaits(&self, path: &Path) -> bool {
+        self.watcher.is_some() && can_be_listed(path)
     }
 
     /// (Re)starts the watcher; false when the OS refuses (e.g. the folder is gone).
@@ -457,7 +462,7 @@ impl Tab {
         for change in std::mem::take(&mut self.deferred) {
             self.apply_change(thumbs, &change);
         }
-        if self.pending_select.as_ref().is_some_and(|p| self.library.get(p).is_none()) {
+        if self.pending_select.as_ref().is_some_and(|p| self.library.get(p).is_none() && !self.awaits(p)) {
             self.pending_select = None;
         }
     }
@@ -1348,6 +1353,57 @@ mod tests {
             assert_eq!(tab.preview.as_ref().map(|p| &p.path), Some(&shown), "{asked:?}");
             assert!(tab.pending_select.is_none(), "{asked:?}");
         }
+    }
+
+    #[test]
+    fn a_file_not_listed_yet_on_a_settled_tab_is_selected_once_it_is() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let (_, old) = real_file(&d[0], "a.png");
+        let (late, _) = real_file(&d[0], "b.png");
+        // The rescan walked past the file before it was written, or nothing is running.
+        for rescanning in [false, true] {
+            let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+            let (tx, _) = hand_scan(&mut tab);
+            tx.send(Scanned::Done(Ok(vec![old.clone()]))).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+
+            let rescan = rescanning.then(|| hand_scan(&mut tab).0);
+            tab.select_when_listed(late.clone());
+            if let Some(tx) = rescan {
+                tx.send(Scanned::Done(Ok(vec![old.clone()]))).unwrap();
+                tab.pump(&ctx, &mut thumbs);
+            }
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            tab.change_tx.send(FsChange::Upsert(late.clone())).unwrap();
+            tab.pump(&ctx, &mut thumbs);
+            draw(&ctx, &mut thumbs, &mut tab, Vec::new());
+            let id = tab.position_of(&late);
+            assert!(id.is_some() && tab.selection.focus() == id, "rescanning: {rescanning}");
+        }
+    }
+
+    #[test]
+    fn a_settled_tab_does_not_wait_for_what_will_not_come_or_after_the_user_acts() {
+        let (root, d) = dirs(1);
+        let (ctx, mut thumbs) = headless(root.path());
+        let (late, _) = real_file(&d[0], "b.png");
+        let (text, _) = real_file(&d[0], "notes.txt");
+        let mut tab = Tab::open(&ctx, d[0].clone(), FolderSettings::default(), &[]);
+        let (tx, _) = hand_scan(&mut tab);
+        tx.send(Scanned::Done(Ok(Vec::new()))).unwrap();
+        tab.pump(&ctx, &mut thumbs);
+        for never in [d[0].join("gone.png"), text] {
+            tab.select_when_listed(never.clone());
+            assert!(tab.pending_select.is_none(), "{never:?}");
+        }
+        tab.select_when_listed(late.clone());
+        draw(&ctx, &mut thumbs, &mut tab, vec![wheel()]);
+        assert!(tab.pending_select.is_none(), "the user acted");
+        tab.watcher = None;
+        tab.select_when_listed(late);
+        assert!(tab.pending_select.is_none(), "nothing would list it");
     }
 
     #[test]

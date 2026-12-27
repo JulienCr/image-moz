@@ -1360,6 +1360,8 @@ impl ImageMozApp {
         if tab.library.is_empty() {
             tab.selection.clear();
             tab.order_snapshot.1.clear();
+            // Nothing to select yet, but acting here still gives up on a file asked for.
+            tab.resolve_pending_select(ui.ctx());
             if tab.is_scanning() {
                 message(ui, "Chargement…", None);
             } else if !tab.recursive || self.config.ignored_folders.is_empty() {
@@ -2110,6 +2112,74 @@ mod tests {
         dragged.1.finish();
         assert!(is_own_drop(Some(&dragged), &file));
         assert!(!is_own_drop(None, &file));
+    }
+
+    /// The app without any native window; its config and thumbnail cache live under `dir`.
+    fn app_in(ctx: &Context, dir: &Path) -> ImageMozApp {
+        let cache = crate::thumbs::DiskCache::open(dir.join("cache")).unwrap();
+        ImageMozApp {
+            config: Config::default(),
+            config_path: dir.join("config.json"),
+            config_dirty: false,
+            last_save: None,
+            thumbs: Thumbs::with_cache(ctx, cache),
+            windows: Windows::default(),
+            cur: ROOT,
+            drag: None,
+            drag_out: None,
+            dragged_out: None,
+            icon: None,
+            scale: 1.0,
+            root_scale: 1.0,
+            closing: Vec::new(),
+            open_requested: false,
+            toast: None,
+            native_theme: HashMap::new(),
+            had_focus: HashMap::new(),
+            focus_regained: HashSet::new(),
+            pending_copy: None,
+            instance: None,
+            published_target: 0,
+            root_window: None,
+            root_restore_asked: false,
+            zoom_rest: 0.0,
+            restore_focus: None,
+            restore_raised: false,
+            render_state: None,
+            model_renderer: None,
+        }
+    }
+
+    #[test]
+    fn acting_on_an_empty_folder_gives_up_on_the_file_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("empty");
+        std::fs::create_dir(&folder).unwrap();
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folder.clone());
+        while app.windows.state(ROOT).tabs[0].is_scanning() {
+            app.pump(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Asked for, written, and not yet reported by the watcher.
+        let late = folder.join("late.png");
+        std::fs::write(&late, b"x").unwrap();
+        app.windows.state_mut(ROOT).tabs[0].select_when_listed(late.clone());
+        let wheel = wheel(egui::MouseWheelUnit::Point, 50.0, Modifiers::NONE);
+        let raw = egui::RawInput { events: vec![wheel], ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| app.central(ui));
+
+        while app.windows.state(ROOT).tabs[0].library.is_empty() {
+            app.pump(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.central(ui));
+        }
+        assert_eq!(app.windows.state(ROOT).tabs[0].selection.focus(), None);
     }
 
     #[test]
