@@ -256,7 +256,8 @@ fn describe(dir: &Path) -> (SystemTime, usize) {
     let mut newest = fs::metadata(dir).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
     let mut count = 0;
     if let Ok(read) = fs::read_dir(dir) {
-        for entry in read.flatten() {
+        // The Finder drops its view settings in every folder it shows.
+        for entry in read.flatten().filter(|e| e.file_name() != ".DS_Store") {
             count += 1;
             if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
                 newest = newest.max(t);
@@ -734,6 +735,19 @@ mod tests {
         assert_eq!(shown(with_orphans), [UUID_OLD, "111111111111", "333333333333"].map(String::from).into());
         let all = ScratchpadSettings { show_empty: true, show_sessionless: true, ..Default::default() };
         assert_eq!(shown(all).len(), 5);
+    }
+
+    #[test]
+    fn a_folder_holding_only_the_finder_file_is_empty() {
+        let fx = Fixture::new();
+        fx.write("tmp/claude/s/555555555555/scratchpad/.DS_Store", "x");
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let file = fx.path("tmp/claude/s/555555555555/scratchpad/.DS_Store");
+        fs::File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+        let rows = fx.scan();
+        let row = row(&rows, "555555555555");
+        assert!(row.is_empty());
+        assert!(row.modified < later, "nor does it date the folder");
     }
 
     #[test]
