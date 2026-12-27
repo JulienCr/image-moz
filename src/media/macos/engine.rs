@@ -12,7 +12,7 @@ use crate::media::player::{
     self, AUDIO_POLL, Engine, Job, LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE, Phase, Shared, Volume, fail,
 };
 
-/// How long frames are still polled fast once a seek completed, for a picture that comes late.
+/// How long a picture is polled fast after it was asked for or a seek completed. It may never come.
 const LATE_FRAME: Duration = Duration::from_millis(250);
 
 /// Nothing is queued: the player's blocks set flags that the thread reads.
@@ -37,7 +37,8 @@ struct Worker {
     deferred_seek: Option<Duration>,
     /// The frame on screen must be produced again: the first one, a new size or a completed seek.
     redraw: bool,
-    sought_at: Option<Instant>,
+    /// When a picture was last expected.
+    expected_at: Option<Instant>,
     last_wake: Instant,
 }
 
@@ -61,7 +62,7 @@ impl Worker {
             out: (0, 0),
             deferred_seek: None,
             redraw: false,
-            sought_at: None,
+            expected_at: None,
             last_wake: Instant::now(),
         })
     }
@@ -100,14 +101,17 @@ impl Worker {
         let out = player::output_size(self.native, self.target);
         if out != self.out {
             self.out = out;
-            self.redraw = true;
+            self.expect_frame();
         }
     }
 
+    fn expect_frame(&mut self) {
+        self.redraw = self.has_video;
+        self.expected_at = Some(Instant::now());
+    }
+
     /// The position follows the request until the newest seek has completed.
-    fn finish_seek(&mut self) {
-        let Some(player) = &self.player else { return };
-        let completed = player.completed_seek();
+    fn finish_seek(&mut self, completed: u64) {
         {
             let mut state = self.shared.state();
             if state.pending_seek.is_none() || completed < state.seek_seq {
@@ -115,8 +119,7 @@ impl Worker {
             }
             state.pending_seek = None;
         }
-        self.redraw = self.has_video;
-        self.sought_at = Some(Instant::now());
+        self.expect_frame();
         (self.wake)();
     }
 
@@ -137,8 +140,8 @@ impl Engine for Worker {
     }
 
     fn poll_interval(&self) -> Duration {
-        let settling = self.sought_at.is_some_and(|at| at.elapsed() < LATE_FRAME);
-        let busy = !self.ready || self.redraw || settling || self.shared.state().pending_seek.is_some();
+        let expecting = self.expected_at.is_some_and(|at| at.elapsed() < LATE_FRAME);
+        let busy = !self.ready || expecting || self.shared.state().pending_seek.is_some();
         player::poll_interval(self.player.is_none(), busy, self.want_play, self.has_video)
     }
 
@@ -202,11 +205,12 @@ impl Engine for Worker {
         if !self.ready {
             return;
         }
-        // Before the seek is found completed: an end reached just before it must see it pending.
+        // Completion read before the end: an end reported before it must find the seek pending.
+        let Some(completed) = self.player.as_ref().map(AvPlayer::completed_seek) else { return };
         if self.player.as_ref().is_some_and(AvPlayer::take_ended) {
             player::reach_end(self, &self.shared.clone(), &self.wake.clone());
         }
-        self.finish_seek();
+        self.finish_seek(completed);
         if let Some(player) = &self.player {
             self.shared.follow_position(player.position());
         }

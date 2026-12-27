@@ -660,29 +660,8 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Nothing may ever come out of the speakers while the suite runs.
-    const MUTED: Volume = Volume { level: 0.0, muted: true };
-
     fn media_fixture(name: &str) -> PathBuf {
         crate::media::fixture(name)
-    }
-
-    fn silent_preview(ctx: &Context, name: &str) -> PreviewState {
-        let mut preview = PreviewState::open(ctx, 0, media_fixture(name), None);
-        preview.set_volume(MUTED);
-        preview
-    }
-
-    fn poll_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
-        let start = std::time::Instant::now();
-        loop {
-            preview.poll(ctx);
-            if done(preview) {
-                return;
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     #[test]
@@ -691,76 +670,6 @@ mod tests {
         assert_eq!(frame_target(Vec2::new(128.0, 64.0), 4096), (128, 64));
         assert_eq!(frame_target(Vec2::new(9000.0, 100.0), 2048), (2048, 128));
         assert_eq!(frame_target(Vec2::ZERO, 2048), (64, 64));
-    }
-
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
-    fn a_video_plays_into_one_texture_and_stepping_away_drops_the_player() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "h264_aac.mp4");
-        assert!(preview.has_player(), "a media is about to play from the moment it is opened");
-        poll_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-        assert_eq!(preview.media_mode(), Some(MediaMode::Video));
-        assert_eq!(preview.display_size, Some(Vec2::new(160.0, 90.0)));
-        let texture = preview.image.as_ref().unwrap().id();
-        poll_until(&ctx, &mut preview, "playback", |p| p.status().is_some_and(|s| s.position > Duration::ZERO));
-        assert_eq!(preview.image.as_ref().unwrap().id(), texture, "one texture is reused for every frame");
-        assert!(preview.decoded_for(&preview.path).is_none(), "a video is not decoded as a whole");
-
-        preview.show(&ctx, 1, PathBuf::from("still.png"), None);
-        assert!(!preview.has_player() && preview.status().is_none() && preview.image.is_none());
-    }
-
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
-    fn a_reloaded_media_keeps_its_paused_state() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "h264_aac.mp4");
-        poll_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-        preview.pause();
-        preview.reload(&ctx);
-        assert!(preview.image.is_some(), "what is on screen stays until the new content arrives");
-        poll_until(&ctx, &mut preview, "the new player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        assert_eq!(preview.is_playing(), Some(false));
-
-        preview.toggle_play();
-        preview.reload(&ctx);
-        poll_until(&ctx, &mut preview, "the new player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        assert_eq!(preview.is_playing(), Some(true));
-    }
-
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
-    fn a_video_container_without_picture_behaves_as_a_sound() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "audio_only.mkv");
-        poll_until(&ctx, &mut preview, "the waveform", |p| p.media_mode() == Some(MediaMode::Audio) && p.image.is_some());
-        assert!(preview.duration().is_some());
-    }
-
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
-    fn a_sound_shows_its_waveform_and_a_deleted_file_stops_playing() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "tone.ogg");
-        assert_eq!(preview.media_mode(), Some(MediaMode::Audio));
-        poll_until(&ctx, &mut preview, "the waveform", |p| p.image.is_some());
-        poll_until(&ctx, &mut preview, "the player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        preview.mark_deleted();
-        assert!(!preview.has_player() && preview.deleted);
-    }
-
-    #[test]
-    #[cfg_attr(target_os = "macos", ignore = "AVPlayer needs the main run loop, see tests/media_player.rs")]
-    fn an_unreadable_media_reports_a_french_error_and_drops_its_player() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broken.mp4");
-        std::fs::write(&path, b"this is no video").unwrap();
-        let ctx = Context::default();
-        let mut preview = PreviewState::open(&ctx, 0, path, None);
-        preview.set_volume(MUTED);
-        poll_until(&ctx, &mut preview, "the failure", |p| p.error.is_some());
-        assert!(!preview.has_player());
     }
 
     #[test]

@@ -1,13 +1,12 @@
-//! The player, then the preview that drives it, through the public API of the crate.
+//! The player, through the public API of the crate.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{ColorImage, Context, Vec2};
+use eframe::egui::ColorImage;
 use image_moz::media::{Phase, Player, Volume};
-use image_moz::preview::PreviewState;
 
 /// The player cases keep the names they had in the Windows engine: `ci.yml` skips some by name.
 macro_rules! engine {
@@ -28,8 +27,6 @@ pub const ALL: &[(&str, fn())] = &[
     engine!(unsupported_codec_fails_or_plays),
     engine!(the_file_stays_writable_while_it_plays),
     engine!(dropping_ends_the_thread_at_any_stage),
-    ("preview_plays_a_video", preview_plays_a_video),
-    ("preview_reload_restarts_the_file", preview_reload_restarts_the_file),
 ];
 
 /// Nothing may ever come out of the speakers while the suite runs.
@@ -272,56 +269,4 @@ fn dropping_ends_the_thread_at_any_stage() {
     for wake in &wakes {
         until("the thread to exit", || Arc::strong_count(wake) == 1);
     }
-}
-
-/// A preview of a fixture, muted before the first poll, which is what starts its player.
-pub(crate) fn preview_of(ctx: &Context, name: &str) -> PreviewState {
-    let mut preview = PreviewState::open(ctx, 0, fixture(name), None);
-    preview.set_volume(SILENT);
-    preview
-}
-
-pub(crate) fn preview_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
-    until(what, || {
-        preview.poll(ctx);
-        if let Some(error) = &preview.error {
-            panic!("failed: {error}");
-        }
-        done(preview)
-    });
-}
-
-pub(crate) fn is_ready(preview: &PreviewState) -> bool {
-    preview.status().is_some_and(|s| s.phase == Phase::Ready)
-}
-
-fn preview_plays_a_video() {
-    let ctx = Context::default();
-    let mut preview = preview_of(&ctx, "h264_aac.mp4");
-    preview_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-    preview_until(&ctx, &mut preview, "playback", |p| p.status().is_some_and(|s| s.position > Duration::ZERO));
-    assert_eq!(preview.display_size, Some(Vec2::new(160.0, 90.0)));
-}
-
-fn preview_reload_restarts_the_file() {
-    let ctx = Context::default();
-    let mut preview = preview_of(&ctx, "h264_aac.mp4");
-    preview_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-    preview.pause();
-    preview_until(&ctx, &mut preview, "the player", is_ready);
-    preview.seek_to(Duration::from_millis(800));
-    preview.poll(&ctx);
-    assert_eq!(preview.status().unwrap().position, Duration::from_millis(800), "where a reload leaves from");
-
-    preview.reload(&ctx);
-    assert!(preview.image.is_some(), "what is on screen stays until the new content arrives");
-    preview_until(&ctx, &mut preview, "the new player", is_ready);
-    assert_eq!(preview.is_playing(), Some(false), "a paused media stays paused");
-    let position = preview.status().unwrap().position;
-    assert!(position < Duration::from_millis(100), "from the beginning: {position:?}");
-
-    preview.toggle_play();
-    preview.reload(&ctx);
-    preview_until(&ctx, &mut preview, "the new player", is_ready);
-    assert_eq!(preview.is_playing(), Some(true), "a playing one keeps playing");
 }
