@@ -172,7 +172,8 @@ mod tests {
         let url = CFURL::from_file_path(path).unwrap();
         let kind = CFString::from_static_str("public.heic");
         let destination = unsafe { CGImageDestination::with_url(&url, &kind, 1, None) }.unwrap();
-        let quality = CFNumber::new_f64(1.0);
+        // 1.0 asks for HEVC 4:4:4, which the software encoder lacks when the hardware one is saturated.
+        let quality = CFNumber::new_f64(0.99);
         let orientation = CFNumber::new_i32(orientation);
         let keys = unsafe {
             [
