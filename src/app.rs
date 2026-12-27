@@ -527,9 +527,8 @@ impl ImageMozApp {
             render_state,
             model_renderer,
         };
-        if let Some(target) = cli {
-            let dest = app.grid_destination();
-            app.open_target(ctx, target, dest);
+        if cli.is_some() {
+            app.open_asked(ctx, cli);
         }
         app
     }
@@ -695,18 +694,29 @@ impl ImageMozApp {
         }
     }
 
+    /// Opens what a launch asks for in the tab window used last; a bare launch asks for nothing.
+    /// Returns the window it concerns.
+    fn open_asked(&mut self, ctx: &Context, target: Option<OpenTarget>) -> WindowId {
+        let shown = match target {
+            Some(target) => {
+                let dest = self.grid_destination();
+                self.open_target(ctx, target, dest)
+            }
+            None => self.windows.last_active(),
+        };
+        // A restore still about to bring its window forward must not cover this one.
+        if let Some((want, _)) = &mut self.restore_focus {
+            *want = shown;
+        }
+        shown
+    }
+
     /// Opens what another launch forwarded in the window used last and brings it forward.
     fn handle_forwarded(&mut self, ctx: &Context) {
         let forwarded = self.instance.as_ref().map(Primary::try_iter).unwrap_or_default();
         for path in forwarded {
             log::debug!("forwarded from another launch: {path:?}");
-            let shown = match path.as_deref().and_then(OpenTarget::from_path) {
-                Some(target) => {
-                    let dest = self.grid_destination();
-                    self.open_target(ctx, target, dest)
-                }
-                None => self.windows.last_active(),
-            };
+            let shown = self.open_asked(ctx, path.as_deref().and_then(OpenTarget::from_path));
             self.raise(ctx, shown);
         }
     }
@@ -2180,6 +2190,24 @@ mod tests {
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.central(ui));
         }
         assert_eq!(app.windows.state(ROOT).tabs[0].selection.focus(), None);
+    }
+
+    #[test]
+    fn a_restore_does_not_cover_the_window_of_the_folder_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["a", "b"].map(|name| dir.path().join(name));
+        folders.iter().for_each(|f| std::fs::create_dir(f).unwrap());
+        let ctx = Context::default();
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folders[0].clone());
+        let mut other = WindowState::default();
+        other.open_folder(&ctx, &app.config, folders[1].clone());
+        let active = app.windows.add(other, None);
+        app.restore_focus = Some((active, Instant::now()));
+
+        let shown = app.open_asked(&ctx, OpenTarget::from_path(&folders[0]));
+        assert_eq!((shown, app.windows.last_active()), (ROOT, ROOT));
+        assert_eq!(app.restore_focus.map(|(want, _)| want), Some(ROOT));
     }
 
     #[test]
