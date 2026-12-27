@@ -1093,8 +1093,10 @@ mod tests {
     fn pictures() -> (Pictures, Context, Thumbs) {
         let root = tempfile::tempdir().unwrap();
         let folder = root.path().join("pics");
-        std::fs::create_dir_all(folder.join("sub")).unwrap();
-        let (broken, clip) = (folder.join("sub/bad.png"), folder.join("sub/clip.png"));
+        let sub = folder.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        // One `join` per component: the cache key hashes the text, and a `/` stays one on Windows.
+        let (broken, clip) = (sub.join("bad.png"), sub.join("clip.png"));
         std::fs::write(&broken, b"not an image").unwrap();
         image::RgbaImage::from_pixel(40, 20, image::Rgba([1, 2, 3, 255])).save(&clip).unwrap();
         let cache = crate::thumbs::DiskCache::open(root.path().join("cache")).unwrap();
