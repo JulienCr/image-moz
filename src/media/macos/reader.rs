@@ -46,7 +46,7 @@ pub enum Refused {
     Failed(DecodeError),
 }
 
-fn unreadable() -> DecodeError {
+pub(super) fn unreadable() -> DecodeError {
     DecodeError::Media(UNREADABLE.into())
 }
 
@@ -311,7 +311,15 @@ mod tests {
         make(&["-f", "lavfi", "-i", "color=s=160x90:d=0.2,setsar=2", "-c:v", "libx264"], &wide);
         let turned = dir.path().join("turned.mkv");
         make(&["-display_rotation", "-90", "-i", wide.to_str().unwrap(), "-c", "copy"], &turned);
-        for (path, size) in [(wide, (320, 90)), (turned, (90, 320))] {
+        // Fractions of a pixel: 872.7 wide, 1166.7 tall.
+        let fraction = |name: &str, source: &str| {
+            let path = dir.path().join(name);
+            make(&["-f", "lavfi", "-i", source, "-c:v", "libx264"], &path);
+            path
+        };
+        let broad = fraction("broad.mkv", "color=s=720x576:d=0.2,setsar=40/33");
+        let narrow = fraction("narrow.mkv", "color=s=1000x500:d=0.2,setsar=3/7");
+        for (path, size) in [(wide, (320, 90)), (turned, (90, 320)), (broad, (873, 576)), (narrow, (1000, 1167))] {
             assert_eq!(video_dimensions(&path).unwrap(), size);
             assert_eq!(video_frame(&path).unwrap().0.dimensions(), size);
         }
@@ -411,6 +419,17 @@ mod tests {
         std::fs::write(&path, &bytes[..bytes.len() / 20]).unwrap();
         let (image, _) = own_frame(&path).ok().expect("the first picture");
         assert_eq!(dominant(&image, 80, 45), 'g');
+    }
+
+    #[test]
+    fn ffmpeg_takes_the_tenth_and_falls_back_to_the_first_picture() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("late.mkv");
+        late_red(&path);
+        assert_eq!(dominant(&video_frame(&path).unwrap().0, 80, 45), 'r');
+        let tools = ffmpeg::find().expect("FFmpeg is needed");
+        let past_the_end = ffmpeg::frame(&tools, &path, Duration::from_secs(60)).unwrap();
+        assert_eq!(dominant(&past_the_end, 80, 45), 'g');
     }
 
     #[test]

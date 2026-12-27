@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use image::{ImageFormat, ImageReader, Limits as ImageLimits, RgbaImage};
 use serde::Deserialize;
 
-use super::reader::UNREADABLE;
+use super::reader::unreadable;
 use crate::formats::{DecodeError, MAX_PIXELS};
 use crate::media::player::{LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE};
 
@@ -50,11 +50,16 @@ pub struct Video {
 
 /// Looked up at every call, so that installing FFmpeg needs no restart.
 pub fn find() -> Option<Tools> {
-    if let Some(folder) = std::env::var_os("IMAGE_MOZ_FFMPEG_DIR").filter(|d| !d.is_empty()) {
+    find_from(std::env::var_os("IMAGE_MOZ_FFMPEG_DIR"), std::env::var_os("PATH"), &FOLDERS)
+}
+
+/// [`find`] without the environment: `only`, when set, replaces the `usual` folders and `path`.
+fn find_from(only: Option<OsString>, path: Option<OsString>, usual: &[&str]) -> Option<Tools> {
+    if let Some(folder) = only.filter(|d| !d.is_empty()) {
         return find_in(&[PathBuf::from(folder)]);
     }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let mut folders: Vec<PathBuf> = FOLDERS.iter().map(PathBuf::from).collect();
+    let path = path.unwrap_or_default();
+    let mut folders: Vec<PathBuf> = usual.iter().map(PathBuf::from).collect();
     // A relative entry would run whatever sits in the current folder.
     folders.extend(std::env::split_paths(&path).filter(|p| p.is_absolute()));
     find_in(&folders)
@@ -131,14 +136,11 @@ impl RawStream {
             height /= sar.min(1.0);
         }
         let turned = self.side_data_list.iter().filter_map(|d| d.rotation).any(|r| (r.abs() % 180.0 - 90.0).abs() < 1.0);
+        // `round` here and in the filter of `frame`: `scale` would truncate.
         let (width, height) = (width.round() as u32, height.round() as u32);
         let size = if turned { (height, width) } else { (width, height) };
         (size.0 > 0 && size.1 > 0).then_some(size)
     }
-}
-
-fn unreadable() -> DecodeError {
-    DecodeError::Media(UNREADABLE.into())
 }
 
 fn parse_probe(json: &[u8]) -> Result<Probe, DecodeError> {
@@ -186,27 +188,31 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<Probe, DecodeError> {
 
 /// The picture at `at`, or the first one when there is none there.
 pub fn frame(tools: &Tools, path: &Path, at: Duration) -> Result<RgbaImage, DecodeError> {
-    let mut png = frame_png(tools, path, at)?;
-    if png.is_empty() && !at.is_zero() {
-        png = frame_png(tools, path, Duration::ZERO)?;
+    let mut picture = picture_at(tools, path, at)?;
+    if picture.is_none() && !at.is_zero() {
+        picture = picture_at(tools, path, Duration::ZERO)?;
     }
-    if png.is_empty() {
-        return Err(unreadable());
-    }
-    decode_png(&png)
+    picture.ok_or_else(unreadable)
 }
 
-/// Empty when FFmpeg gave no picture.
-fn frame_png(tools: &Tools, path: &Path, at: Duration) -> Result<Vec<u8>, DecodeError> {
+/// `None` when FFmpeg gave no picture.
+fn picture_at(tools: &Tools, path: &Path, at: Duration) -> Result<Option<RgbaImage>, DecodeError> {
     let seek = format!("{:.6}", at.as_secs_f64());
     let before = [OsStr::new("-nostdin"), OsStr::new("-ss"), OsStr::new(&seek)];
     let mut command = command(&tools.ffmpeg, &before, path);
     command.args(["-map", "0:V:0", "-frames:v", "1", "-vf"]);
     // Square pixels, as macOS shows them: the wider side of a pixel is stretched.
-    command.arg(r"scale=w=iw*max(sar\,1):h=if(gt(sar\,0)\,ih/min(sar\,1)\,ih)");
+    command.arg(r"scale=w=round(iw*max(sar\,1)):h=if(gt(sar\,0)\,round(ih/min(sar\,1))\,ih)");
     command.args(["-pix_fmt", "rgb24", "-f", "image2pipe", "-c:v", "png", "-"]);
     let (png, done) = collect(&mut command, MAX_PIXELS * 4)?;
-    Ok(if done { png } else { Vec::new() })
+    if png.is_empty() {
+        return Ok(None);
+    }
+    // A damaged file can fail FFmpeg after a whole picture. A cut PNG misses rows and does not decode.
+    match decode_png(&png) {
+        Err(_) if !done => Ok(None),
+        decoded => decoded.map(Some),
+    }
 }
 
 fn decode_png(png: &[u8]) -> Result<RgbaImage, DecodeError> {
@@ -352,8 +358,12 @@ pub(crate) mod tests {
     }
 
     fn tool(folder: &Path, name: &str) {
+        script(folder, name, "");
+    }
+
+    fn script(folder: &Path, name: &str, body: &str) {
         let path = folder.join(name);
-        std::fs::write(&path, "#!/bin/sh\n").unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
@@ -371,6 +381,43 @@ pub(crate) mod tests {
         tool(&c, "ffprobe");
         let found = find_in(&[a, b, c.clone()]).unwrap();
         assert_eq!((found.ffmpeg, found.ffprobe), (c.join("ffmpeg"), c.join("ffprobe")));
+    }
+
+    #[test]
+    fn the_override_replaces_every_folder_and_relative_entries_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (full, empty) = (dir.path().join("full"), dir.path().join("empty"));
+        std::fs::create_dir(&full).unwrap();
+        std::fs::create_dir(&empty).unwrap();
+        tool(&full, "ffmpeg");
+        tool(&full, "ffprobe");
+        let path = Some(full.clone().into_os_string());
+        let usual = [full.to_str().unwrap()];
+        assert!(find_from(None, path.clone(), &[]).is_some());
+        assert!(find_from(Some("".into()), path.clone(), &[]).is_some(), "empty is unset");
+        assert!(find_from(Some(empty.into_os_string()), path, &usual).is_none());
+        assert!(find_from(Some(full.clone().into_os_string()), None, &[]).is_some());
+
+        // The same folder, written from the current one.
+        let up: PathBuf = std::env::current_dir().unwrap().components().skip(1).map(|_| "..").collect();
+        let relative = up.join(full.strip_prefix("/").unwrap());
+        assert!(relative.join("ffmpeg").is_file(), "{}", relative.display());
+        assert!(find_from(None, Some(relative.into_os_string()), &[]).is_none());
+    }
+
+    #[test]
+    fn a_whole_picture_survives_a_failing_ffmpeg_and_a_cut_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        script(dir.path(), "ffmpeg", "cat \"$0.png\"\nexit 1\n");
+        let tools = Tools { ffmpeg: dir.path().join("ffmpeg"), ffprobe: PathBuf::new() };
+        let noisy = RgbaImage::from_fn(64, 64, |x, y| image::Rgba([(x * 37 + y * 91) as u8, (x * y) as u8, y as u8, 255]));
+        let mut png = Vec::new();
+        noisy.write_to(&mut Cursor::new(&mut png), ImageFormat::Png).unwrap();
+        let answer = dir.path().join("ffmpeg.png");
+        std::fs::write(&answer, &png).unwrap();
+        assert_eq!(frame(&tools, Path::new("/a.mkv"), Duration::ZERO).unwrap(), noisy);
+        std::fs::write(&answer, &png[..png.len() / 2]).unwrap();
+        assert!(frame(&tools, Path::new("/a.mkv"), Duration::ZERO).is_err());
     }
 
     #[test]
@@ -438,28 +485,39 @@ pub(crate) mod tests {
         command
     }
 
-    #[test]
-    fn a_stuck_process_is_killed_and_waited_for() {
-        let short = Duration::from_millis(500);
-        let cases = [
-            // Silent.
-            ("/bin/sleep 600", Limits { stall: short, total: Duration::from_secs(600) }),
-            // Never silent, never done.
-            ("/usr/bin/yes", Limits { stall: Duration::from_secs(600), total: short }),
-            // Output closed, still running.
-            ("/bin/sleep 600 >&- 2>&-", Limits { stall: short, total: short }),
-        ];
-        for (then, limits) in cases {
+    /// Runs `then` under `limits(short)`; `short` doubles until the shell had time to say its pid.
+    fn killed_pid(then: &str, limits: fn(Duration) -> Limits) -> String {
+        let mut short = Duration::from_millis(500);
+        loop {
             let mut said = Vec::new();
-            let outcome = run(&mut shell(then), limits, |bytes| {
+            let outcome = run(&mut shell(then), limits(short), |bytes| {
                 if said.len() < 32 {
                     said.extend_from_slice(bytes);
                 }
                 Ok(())
             });
             assert!(matches!(outcome, Err(DecodeError::Media(m)) if m == LOAD_TIMEOUT_MESSAGE), "{then}");
-            let pid = String::from_utf8_lossy(&said).lines().next().unwrap().to_owned();
-            assert!(!is_alive(&pid), "{then}");
+            if let Some((pid, _)) = String::from_utf8_lossy(&said).split_once('\n') {
+                return pid.to_owned();
+            }
+            short *= 2;
+            assert!(short < Duration::from_secs(60), "{then}: the shell never said its pid");
+        }
+    }
+
+    #[test]
+    fn a_stuck_process_is_killed_and_waited_for() {
+        const NEVER: Duration = Duration::from_secs(600);
+        let cases: [(&str, fn(Duration) -> Limits); 3] = [
+            // Silent.
+            ("/bin/sleep 600", |short| Limits { stall: short, total: NEVER }),
+            // Never silent, never done.
+            ("/usr/bin/yes", |short| Limits { stall: NEVER, total: short }),
+            // Output closed, still running.
+            ("/bin/sleep 600 >&- 2>&-", |short| Limits { stall: short, total: short }),
+        ];
+        for (then, limits) in cases {
+            assert!(!is_alive(&killed_pid(then, limits)), "{then}");
         }
     }
 
