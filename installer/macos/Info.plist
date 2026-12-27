@@ -1,0 +1,103 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleName</key>
+	<string>Image Moz</string>
+	<key>CFBundleDisplayName</key>
+	<string>Image Moz</string>
+	<key>CFBundleIdentifier</key>
+	<string>io.github.juliencr.image-moz</string>
+	<key>CFBundleExecutable</key>
+	<string>image-moz</string>
+	<key>CFBundleIconFile</key>
+	<string>icon</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@VERSION@</string>
+	<key>CFBundleVersion</key>
+	<string>@VERSION@</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Media</string>
+			<key>CFBundleTypeExtensions</key>
+			<array>
+				<string>png</string>
+				<string>jpg</string>
+				<string>jpeg</string>
+				<string>webp</string>
+				<string>bmp</string>
+				<string>gif</string>
+				<string>tif</string>
+				<string>tiff</string>
+				<string>exr</string>
+				<string>hdr</string>
+				<string>svg</string>
+				<string>psd</string>
+				<string>heic</string>
+				<string>heif</string>
+				<string>avif</string>
+				<string>glb</string>
+				<string>gltf</string>
+				<string>obj</string>
+				<string>stl</string>
+				<string>3mf</string>
+				<string>blend</string>
+				<string>mp4</string>
+				<string>mov</string>
+				<string>webm</string>
+				<string>mkv</string>
+				<string>wav</string>
+				<string>mp3</string>
+				<string>ogg</string>
+			</array>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+		</dict>
+	</array>
+	<key>NSServices</key>
+	<array>
+		<dict>
+			<key>NSMessage</key>
+			<string>openFolder</string>
+			<key>NSPortName</key>
+			<string>Image Moz</string>
+			<!-- Without it the service is registered but stays out of the Services menu. -->
+			<key>NSRequiredContext</key>
+			<dict/>
+			<key>NSMenuItem</key>
+			<dict>
+				<key>default</key>
+				<string>Ouvrir dans Image Moz</string>
+			</dict>
+			<key>NSSendFileTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+</dict>
+</plist>

@@ -10,7 +10,7 @@ use crate::cgbi::{self, CgbiError};
 use crate::model::offscreen::{MODEL_RENDER_SIZE, Offscreen};
 use crate::model::{self, ModelError};
 use crate::media::reader as media;
-use crate::{openexr, photoshop, svg, wic};
+use crate::{openexr, photoshop, svg, system_image};
 
 const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "webp", "bmp", "gif", "tif", "tiff", "exr", "hdr", "svg", "psd", "heic",
@@ -19,6 +19,16 @@ const EXTENSIONS: &[&str] = &[
 const MODEL_EXTENSIONS: &[&str] = &["glb", "gltf", "obj", "stl", "3mf"];
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "webm", "mkv"];
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "mp3", "ogg"];
+const BLEND_EXTENSIONS: &[&str] = &["blend"];
+
+/// Every supported extension, lower case.
+pub fn extensions() -> impl Iterator<Item = &'static str> {
+    let listed = [EXTENSIONS, MODEL_EXTENSIONS, BLEND_EXTENSIONS, VIDEO_EXTENSIONS, AUDIO_EXTENSIONS];
+    listed.into_iter().flatten().copied()
+}
+
+/// Largest image the hand-rolled and OS decoders allocate for.
+pub(crate) const MAX_PIXELS: u64 = 1 << 28;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum MediaKind {
@@ -58,12 +68,15 @@ pub enum DecodeError {
     Svg(String),
     #[error("psd error: {0}")]
     Psd(String),
-    #[error("wic error: {0}")]
-    Wic(String),
+    #[error("{0}")]
+    SystemImage(String),
     #[error("Codec manquant : installez « {0} » depuis le Microsoft Store")]
     MissingCodec(&'static str),
     #[error("{0}")]
     Media(String),
+    /// The format cannot be read here; the text tells the user why.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("no embedded preview")]
     NoPreview,
 }
@@ -90,7 +103,7 @@ pub fn kind(path: &Path) -> Option<MediaKind> {
         Some(MediaKind::Image)
     } else if MODEL_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Model)
-    } else if ext == "blend" {
+    } else if BLEND_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Blend)
     } else if VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         Some(MediaKind::Video)
@@ -136,7 +149,7 @@ pub fn dimensions(path: &Path) -> Result<(u32, u32), DecodeError> {
             let head = read_head(path)?;
             match source(path, &head) {
                 Source::Psd => photoshop::dimensions(&head),
-                Source::Wic(codec) => wic::dimensions(path, codec),
+                Source::System(codec) => system_image::dimensions(path, codec),
                 Source::Svg => svg::dimensions(path),
                 Source::Raster if cgbi::is_cgbi(&head) => Ok(cgbi::dimensions(&head)?),
                 Source::Raster => {
@@ -177,7 +190,7 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
             let head = read_head(path)?;
             Ok(still(match source(path, &head) {
                 Source::Psd => photoshop::decode(path)?,
-                Source::Wic(codec) => wic::decode(path, codec)?,
+                Source::System(codec) => system_image::decode(path, codec)?,
                 Source::Svg => svg::decode(path)?,
                 Source::Raster if cgbi::is_cgbi(&head) => cgbi::decode(&std::fs::read(path)?)?,
                 Source::Raster => {
@@ -197,7 +210,7 @@ pub fn decode(path: &Path) -> Result<Decoded, DecodeError> {
 /// says the file is an image, and exports often carry a wrong one.
 enum Source {
     Psd,
-    Wic(wic::Codec),
+    System(system_image::Codec),
     Svg,
     Raster,
 }
@@ -205,8 +218,8 @@ enum Source {
 fn source(path: &Path, head: &[u8]) -> Source {
     if head.starts_with(b"8BPS") {
         Source::Psd
-    } else if let Some(codec) = wic::Codec::sniff(head) {
-        Source::Wic(codec)
+    } else if let Some(codec) = system_image::Codec::sniff(head) {
+        Source::System(codec)
     } else if extension(path).as_deref() == Some("svg") {
         Source::Svg
     } else {
@@ -274,6 +287,14 @@ mod tests {
     }
 
     #[test]
+    fn the_bundle_declares_every_format() {
+        let plist = include_str!("../installer/macos/Info.plist");
+        for ext in extensions() {
+            assert!(plist.contains(&format!("<string>{ext}</string>")), "{ext}");
+        }
+    }
+
+    #[test]
     fn decode_png_roundtrip() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.png");
@@ -335,10 +356,12 @@ mod tests {
         assert_eq!(kind(Path::new("a.ogg")), Some(MediaKind::Audio));
     }
 
+    #[cfg(windows)]
     fn media_fixture(name: &str) -> std::path::PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media").join(name)
     }
 
+    #[cfg(windows)]
     #[test]
     fn decode_video_returns_a_frame_and_the_duration() {
         let path = media_fixture("h264_aac.mp4");
@@ -352,6 +375,7 @@ mod tests {
         assert_eq!(decoded.triangles, None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn decode_audio_returns_a_waveform_and_dimensions_skip_reading() {
         assert_eq!(dimensions(Path::new("missing.mp3")).unwrap(), media::WAVEFORM_SIZE);
@@ -360,6 +384,7 @@ mod tests {
         assert!(decoded.duration.is_some());
     }
 
+    #[cfg(windows)]
     #[test]
     fn corrupt_video_is_a_media_error_in_french() {
         let dir = tempfile::tempdir().unwrap();
@@ -472,10 +497,23 @@ mod tests {
 
     #[test]
     fn decode_avif_when_the_codec_is_installed() {
-        let path = image_fixture("tiny.avif");
+        red_and_blue_halves("tiny.avif");
+    }
+
+    #[test]
+    fn decode_heic_when_the_codec_is_installed() {
+        red_and_blue_halves("tiny.heic");
+    }
+
+    /// 16x16, left half red. Skipped where the codec is optional, which is never macOS.
+    fn red_and_blue_halves(name: &str) {
+        let path = image_fixture(name);
         match decode(&path) {
             Err(DecodeError::MissingCodec(name)) => {
-                eprintln!("skipped: no AVIF codec on this machine ({name})");
+                if cfg!(target_os = "macos") {
+                    panic!("macOS ships the codec: {name}");
+                }
+                eprintln!("skipped: no codec on this machine ({name})");
                 assert!(matches!(dimensions(&path), Err(DecodeError::MissingCodec(_))));
             }
             Err(e) => panic!("{e}"),
@@ -495,7 +533,7 @@ mod tests {
         std::fs::write(&path, b"\0\0\0\x18ftypheic\0\0\0\0mif1heic garbage").unwrap();
         match decode(&path) {
             Err(DecodeError::MissingCodec(name)) => assert!(name.contains("HEIF")),
-            Err(DecodeError::Wic(_)) => {}
+            Err(DecodeError::SystemImage(_)) => {}
             other => panic!("unexpected: {:?}", other.map(|d| d.image.dimensions())),
         }
     }

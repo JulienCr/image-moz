@@ -3,8 +3,9 @@ use std::io::Read;
 use flate2::read::DeflateDecoder;
 use image::RgbaImage;
 
+use crate::formats::MAX_PIXELS;
+
 const SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
-const MAX_PIXELS: u64 = 1 << 28;
 
 #[derive(Debug, thiserror::Error)]
 #[error("invalid CgBI png: {0}")]

@@ -1912,10 +1912,12 @@ dependencies = [
 name = "image-moz"
 version = "0.5.0"
 dependencies = [
+ "block2 0.6.2",
  "bytemuck",
  "chrono",
  "crossbeam-channel",
  "directories",
+ "dispatch2",
  "eframe",
  "env_logger",
  "exr",
@@ -1926,9 +1928,16 @@ dependencies = [
  "log",
  "notify",
  "notify-debouncer-full",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-foundation 0.3.2",
+ "objc2-image-io",
  "pollster",
  "psd",
  "quick-xml 0.42.0",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "ruzstd",
@@ -1939,6 +1948,7 @@ dependencies = [
  "thiserror 2.0.21",
  "threemf",
  "tobj",
+ "unicode-normalization",
  "windows",
  "windows-core",
  "winresource",
@@ -2665,6 +2675,16 @@ dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-image-io"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32b0446e98cf4a784cc7a0177715ff317eeaa8463841c616cfc78aa4f953c4ea"
+dependencies = [
+ "objc2-core-foundation",
+ "objc2-core-graphics",
 ]
 
 [[package]]
@@ -4094,6 +4114,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unicode-script"

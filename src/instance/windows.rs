@@ -27,8 +27,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 use windows::core::PCWSTR;
 
-/// What a launch asks of the running instance: open this path, or (`None`) just come forward.
-pub type Forwarded = Option<PathBuf>;
+use super::{Claim, Forwarded};
 
 type Wake = Arc<dyn Fn() + Send + Sync>;
 
@@ -270,6 +269,25 @@ fn forward_within(names: &Names, arg: Option<&Path>, timeout: Duration) -> io::R
         remaining.drain(..written as usize);
     }
     Ok(())
+}
+
+/// Becomes the primary instance, or hands `cli` to the one already running.
+pub fn claim(cli: Option<&Path>) -> Claim {
+    let names = Names::for_current_user();
+    match acquire(&names) {
+        Ok(Acquired::First(primary)) => Claim::Run(Some(primary)),
+        Ok(Acquired::Existing) => match forward(&names, cli) {
+            Ok(()) => Claim::Handed,
+            Err(e) => {
+                log::warn!("cannot reach the running instance, starting standalone: {e}");
+                Claim::Run(None)
+            }
+        },
+        Err(e) => {
+            log::warn!("single-instance check failed, starting standalone: {e}");
+            Claim::Run(None)
+        }
+    }
 }
 
 #[cfg(test)]

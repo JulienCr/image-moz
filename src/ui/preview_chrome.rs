@@ -11,6 +11,7 @@ use eframe::egui::{
 use super::media_bar;
 use super::preview_view::{Info, NOTCH_FACTOR, Nav};
 use super::theme::{self, icons};
+use crate::shortcuts;
 use crate::model::UpAxis;
 use crate::preview::{MediaMode, PreviewState};
 
@@ -39,15 +40,15 @@ const PILL_SIDE_MARGIN: f32 = 16.0;
 
 const IMAGE_HELP: &[(&str, &str)] = &[
     ("← →", "précédente / suivante"),
-    ("Molette", "zoom au curseur"),
+    (shortcuts::WHEEL_GESTURE, "zoom au curseur"),
     ("Glisser", "déplacer"),
     ("0", "ajuster"),
     ("Espace", "fermer"),
 ];
 const MODEL_HELP: &[(&str, &str)] = &[
-    ("Clic milieu", "orbite"),
-    ("Maj + clic milieu", "déplacer"),
-    ("Molette", "rapprocher"),
+    (shortcuts::ORBIT_GESTURE, "orbite"),
+    (shortcuts::PAN_GESTURE, "déplacer"),
+    (shortcuts::WHEEL_GESTURE, "rapprocher"),
     ("U", "Y/Z-up"),
     ("← →", "modèle suivant"),
 ];
@@ -56,7 +57,7 @@ const VIDEO_HELP: &[(&str, &str)] = &[
     ("Maj + ← →", "± 5 s"),
     ("M", "son"),
     ("← →", "précédente / suivante"),
-    ("Molette", "zoom"),
+    (shortcuts::WHEEL_GESTURE, "zoom"),
     ("Échap", "fermer"),
 ];
 const AUDIO_HELP: &[(&str, &str)] = &[

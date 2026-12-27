@@ -19,9 +19,10 @@ use crate::layout::{Dir, LayoutKind};
 use crate::library::{Entry, Filter};
 use crate::model::gpu::ModelRenderer;
 use crate::model::offscreen::build_renderer;
-use crate::platform;
+use crate::platform::{self, DragEnd};
 use crate::preview::{self, PreviewState};
 use crate::scratchpads::{self, CACHE_FILE, ScanRequest};
+use crate::shortcuts::{self, fresh_press};
 use crate::tab::{FolderIssue, OpenTarget, SCRATCHPADS_ROOT, Tab, WindowState, absolute, wake};
 use crate::ui::gallery::{self, Thumbs};
 use crate::ui::empty;
@@ -32,7 +33,7 @@ use crate::ui::status::{self, StatusInfo};
 use crate::ui::tabbar::{self, DragView};
 use crate::ui::theme::{self, ThemeChoice};
 use crate::ui::toolbar;
-use crate::viewer::{Viewer, ViewerFile};
+use crate::viewer::Viewer;
 use crate::windows::{Change, Placement, ROOT, Step, WindowId, WindowPlan, Windows, session_plan};
 
 const SAVE_INTERVAL: Duration = Duration::from_secs(1);
@@ -77,6 +78,7 @@ struct TabDrag {
     target: Option<DropTarget>,
 }
 
+#[derive(Debug, PartialEq)]
 enum KeyAction {
     Move(Dir, bool),
     CopyFiles,
@@ -112,24 +114,15 @@ enum TabShortcut {
     Cycle(isize),
 }
 
-/// A key press that is not an OS auto-repeat.
-fn fresh_press(input: &egui::InputState, key: Key) -> bool {
-    input
-        .events
-        .iter()
-        .any(|e| matches!(e, egui::Event::Key { key: k, pressed: true, repeat: false, .. } if *k == key))
-}
-
 /// What a key press asks of a preview, in a window or detached.
 ///
 /// `media` is true while a video or sound is playing: it takes `Espace`, `Maj` + arrows and `M`.
 fn preview_action(i: &mut egui::InputState, media: bool, detachable: bool) -> Option<PreviewAction> {
+    if detachable && shortcuts::take_detach(i) {
+        return Some(PreviewAction::Detach);
+    }
     let m = i.modifiers;
     if m.command {
-        let fresh_space = fresh_press(i, Key::Space);
-        if detachable && !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
-            return Some(PreviewAction::Detach);
-        }
         // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
         let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
         if m.shift || !copy {
@@ -171,6 +164,55 @@ fn preview_action(i: &mut egui::InputState, media: bool, detachable: bool) -> Op
     }
 }
 
+/// The gallery's action for this frame's keys, none while a text field has them.
+fn gallery_keys(ctx: &Context) -> Option<KeyAction> {
+    if ctx.egui_wants_keyboard_input() {
+        return None;
+    }
+    ctx.input_mut(|i| {
+        if shortcuts::take_detach(i) {
+            return Some(KeyAction::OpenWindow);
+        }
+        let m = i.modifiers;
+        if m.command {
+            // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
+            let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
+            if m.shift || !copy {
+                return None;
+            }
+            return Some(if m.alt { KeyAction::CopyPaths } else { KeyAction::CopyFiles });
+        }
+        // `Ctrl` alone is not the command key on a Mac.
+        if m.alt || m.ctrl {
+            return None;
+        }
+        for (key, dir) in [
+            (Key::ArrowLeft, Dir::Left),
+            (Key::ArrowRight, Dir::Right),
+            (Key::ArrowUp, Dir::Up),
+            (Key::ArrowDown, Dir::Down),
+        ] {
+            if i.key_pressed(key) {
+                i.consume_key(m, key);
+                return Some(KeyAction::Move(dir, m.shift));
+            }
+        }
+        let fresh_space = fresh_press(i, Key::Space);
+        if !m.shift && i.consume_key(m, Key::Space) && fresh_space {
+            return Some(KeyAction::Open);
+        }
+        (!m.shift && i.key_pressed(Key::P)).then_some(KeyAction::Pin)
+    })
+}
+
+/// Like [`gallery_keys`], for the preview in a window.
+fn preview_keys(ctx: &Context, media: bool) -> Option<PreviewAction> {
+    if ctx.egui_wants_keyboard_input() {
+        return None;
+    }
+    ctx.input_mut(|i| preview_action(i, media, true))
+}
+
 /// The actions that only touch what is previewed.
 fn apply_to_preview(preview: &mut PreviewState, action: PreviewAction) {
     match action {
@@ -192,10 +234,11 @@ fn apply_to_preview(preview: &mut PreviewState, action: PreviewAction) {
 fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
     let cmd = Modifiers::COMMAND;
     let (fresh_t, fresh_w, fresh_s) = (fresh_press(i, Key::T), fresh_press(i, Key::W), fresh_press(i, Key::S));
+    let switch = shortcuts::TAB_SWITCH;
     // consume_key ignores an extra Shift, so the Shift variant has to be tried first.
-    if i.consume_key(cmd | Modifiers::SHIFT, Key::Tab) {
+    if i.consume_key(switch | Modifiers::SHIFT, Key::Tab) {
         Some(TabShortcut::Cycle(-1))
-    } else if i.consume_key(cmd, Key::Tab) {
+    } else if i.consume_key(switch, Key::Tab) {
         Some(TabShortcut::Cycle(1))
     } else if i.consume_key(cmd | Modifiers::SHIFT, Key::S) && fresh_s {
         Some(TabShortcut::Scratchpads)
@@ -205,6 +248,54 @@ fn tab_shortcut(i: &mut egui::InputState) -> Option<TabShortcut> {
         Some(TabShortcut::CloseActive)
     } else {
         None
+    }
+}
+
+/// Trackpad travel, in points, that resizes the thumbnails by one step.
+const POINTS_PER_ZOOM_STEP: f32 = 40.0;
+
+/// Thumbnail size steps asked by this frame's `Cmd` or `Ctrl` wheel events; `rest` keeps a part step.
+fn zoom_steps(events: &[egui::Event], rest: &mut f32) -> i32 {
+    let mut steps = 0;
+    // Raw events, not zoom_delta(): egui smooths the wheel over several frames.
+    for event in events {
+        if let egui::Event::MouseWheel { unit, delta, modifiers, .. } = event
+            && modifiers.command
+            && delta.y != 0.0
+        {
+            if *unit == egui::MouseWheelUnit::Point {
+                let travel = delta.y / POINTS_PER_ZOOM_STEP;
+                // A small move back must not first undo the part step left the other way.
+                if travel.abs() < 1.0 && travel * *rest < 0.0 {
+                    *rest = 0.0;
+                }
+                *rest += travel;
+                steps += rest.trunc() as i32;
+                *rest -= rest.trunc();
+            } else {
+                steps += delta.y.signum() as i32;
+            }
+        }
+    }
+    steps
+}
+
+/// What a pass does with a secondary window.
+#[derive(Debug, PartialEq)]
+enum Secondary {
+    Show,
+    /// It has to be created and cannot be: bring the root back and ask for another pass.
+    RestoreRoot,
+    /// Still cannot: leave it for a later pass.
+    Wait,
+}
+
+/// eframe paints a minimized or hidden root without an event loop, and panics if that pass creates a window.
+fn secondary_step(exists: bool, root_blocks: bool, restore_asked: bool) -> Secondary {
+    match (exists || !root_blocks, restore_asked) {
+        (true, _) => Secondary::Show,
+        (false, false) => Secondary::RestoreRoot,
+        (false, true) => Secondary::Wait,
     }
 }
 
@@ -220,14 +311,14 @@ pub struct ImageMozApp {
     drag: Option<TabDrag>,
     /// Files to drag out of a window once its frame is built.
     drag_out: Option<(WindowId, Vec<PathBuf>)>,
-    /// What was dragged out last, and when that drag ended.
-    dragged_out: Option<(Vec<PathBuf>, Instant)>,
+    /// What was dragged out last, and when that drag ends.
+    dragged_out: Option<(Vec<PathBuf>, DragEnd)>,
     icon: Option<Arc<IconData>>,
-    /// Pixels per point a new window starts with, used to turn stored pixels into points.
+    /// Desktop units per point a new window starts with, used to turn stored bounds into points.
     scale: f32,
-    /// Pixels per point of the root window, for placing it after another window replaced it.
+    /// Desktop units per point of the root window, for placing it after another window replaced it.
     root_scale: f32,
-    /// Windows whose title bar close button was pressed this frame.
+    /// Windows asked to close, possibly by a `logic` pass; emptied by `end_frame`.
     closing: Vec<WindowId>,
     open_requested: bool,
     toast: Option<Toast>,
@@ -239,6 +330,12 @@ pub struct ImageMozApp {
     pending_copy: Option<PendingCopy>,
     instance: Option<Primary>,
     published_target: isize,
+    /// The window of the root viewport, which outlives the content it shows; macOS only.
+    root_window: Option<isize>,
+    /// The root was asked back to open a window, and has not returned yet.
+    root_restore_asked: bool,
+    /// Trackpad travel not yet worth a thumbnail size step.
+    zoom_rest: f32,
     /// Window to bring forward after a restore, while the OS hands the focus to the last one created.
     restore_focus: Option<(WindowId, Instant)>,
     restore_raised: bool,
@@ -269,6 +366,11 @@ fn load_icon() -> Option<Arc<IconData>> {
     }
 }
 
+/// `geometry::fit_to_monitors` with the frame of this platform's windows.
+fn fit(saved: WindowBounds, work: &[PxRect], scale: f32) -> Fitted {
+    geometry::fit_to_monitors(saved, work, scale, platform::window_frame())
+}
+
 /// Builder for a window; `fitted` is `None` for the default size and a system-chosen position.
 fn window_builder(title: String, fitted: Option<Fitted>, scale: f32, icon: Option<Arc<IconData>>) -> ViewportBuilder {
     let (width, height) = fitted.map_or(DEFAULT_SIZE, |f| (f.size.0 as f32 / scale, f.size.1 as f32 / scale));
@@ -289,7 +391,7 @@ impl Startup {
     pub fn from_config(config: Config) -> Self {
         let (plans, active_window) = session_plan(&config.session, |p| can_restore(&config, p));
         let (monitors, scale) = (platform::monitor_work_areas(), platform::system_scale());
-        let root_fit = plans.first().and_then(|p| p.bounds).map(|b| geometry::fit_to_monitors(b, &monitors, scale));
+        let root_fit = plans.first().and_then(|p| p.bounds).map(|b| fit(b, &monitors, scale));
         let root_placement = root_fit.and_then(|f| {
             let (x, y) = f.position?;
             Some(WindowBounds { x, y, width: f.size.0, height: f.size.1 })
@@ -300,7 +402,7 @@ impl Startup {
     /// The root viewport, placed where the first stored window was when it is still on a monitor.
     pub fn root_viewport(&self) -> ViewportBuilder {
         let stored = self.plans.first().and_then(|p| p.bounds);
-        let fitted = stored.map(|b| geometry::fit_to_monitors(b, &self.monitors, self.scale));
+        let fitted = stored.map(|b| fit(b, &self.monitors, self.scale));
         window_builder(APP_NAME.to_string(), fitted, self.scale, self.icon.clone())
     }
 }
@@ -373,7 +475,7 @@ impl ImageMozApp {
                 }
                 ROOT
             } else {
-                let fitted = plan.bounds.map(|b| geometry::fit_to_monitors(b, &monitors, scale));
+                let fitted = plan.bounds.map(|b| fit(b, &monitors, scale));
                 windows.add(state, fitted)
             };
             if let Some(window) = windows.get_mut(id) {
@@ -417,14 +519,16 @@ impl ImageMozApp {
             pending_copy: None,
             instance,
             published_target: 0,
+            root_window: platform::root_window(cc),
+            root_restore_asked: false,
             restore_focus: restore_focus.map(|id| (id, Instant::now())),
             restore_raised: false,
+            zoom_rest: 0.0,
             render_state,
             model_renderer,
         };
-        if let Some(target) = cli {
-            let dest = app.grid_destination();
-            app.open_target(ctx, target, dest);
+        if cli.is_some() {
+            app.open_asked(ctx, cli);
         }
         app
     }
@@ -590,18 +694,29 @@ impl ImageMozApp {
         }
     }
 
+    /// Opens what a launch asks for in the tab window used last; a bare launch asks for nothing.
+    /// Returns the window it concerns.
+    fn open_asked(&mut self, ctx: &Context, target: Option<OpenTarget>) -> WindowId {
+        let shown = match target {
+            Some(target) => {
+                let dest = self.grid_destination();
+                self.open_target(ctx, target, dest)
+            }
+            None => self.windows.last_active(),
+        };
+        // A restore still about to bring its window forward must not cover this one.
+        if let Some((want, _)) = &mut self.restore_focus {
+            *want = shown;
+        }
+        shown
+    }
+
     /// Opens what another launch forwarded in the window used last and brings it forward.
     fn handle_forwarded(&mut self, ctx: &Context) {
         let forwarded = self.instance.as_ref().map(Primary::try_iter).unwrap_or_default();
         for path in forwarded {
             log::debug!("forwarded from another launch: {path:?}");
-            let shown = match path.as_deref().and_then(OpenTarget::from_path) {
-                Some(target) => {
-                    let dest = self.grid_destination();
-                    self.open_target(ctx, target, dest)
-                }
-                None => self.windows.last_active(),
-            };
+            let shown = self.open_asked(ctx, path.as_deref().and_then(OpenTarget::from_path));
             self.raise(ctx, shown);
         }
     }
@@ -621,6 +736,7 @@ impl ImageMozApp {
     /// Collects scan results and watcher events of every tab of every window, then thumbnail results.
     fn pump(&mut self, ctx: &Context) {
         for tab in self.windows.iter_mut().flat_map(|w| w.state.tabs.iter_mut()) {
+            tab.set_ignored(ctx, &mut self.thumbs, &self.config.ignored_folders);
             tab.pump(ctx, &mut self.thumbs);
         }
         let mut owners: Vec<_> = self
@@ -634,10 +750,10 @@ impl ImageMozApp {
     }
 
     /// Reads what the viewport reports about its window. Returns where the drawing area sits on screen,
-    /// in physical pixels, and the pixels per point; `None` while minimized.
+    /// in desktop units, and those per point; `None` while minimized.
     fn observe_window(&mut self, ctx: &Context, id: WindowId) -> Option<(Pos2, f32)> {
         let info = ctx.input(|i| i.viewport().clone());
-        let scale = ctx.pixels_per_point();
+        let scale = platform::desktop_scale(ctx.pixels_per_point());
         if id == ROOT {
             self.root_scale = scale;
         }
@@ -754,7 +870,7 @@ impl ImageMozApp {
         let default = ((DEFAULT_SIZE.0 * scale) as u32, (DEFAULT_SIZE.1 * scale) as u32);
         let size = from.and_then(|w| w.bounds).map_or(default, |b| (b.width, b.height));
         let wanted = geometry::detach_bounds((drag.cursor_px.x as i32, drag.cursor_px.y as i32), size, scale);
-        let fitted = geometry::fit_to_monitors(wanted, &platform::monitor_work_areas(), scale);
+        let fitted = fit(wanted, &platform::monitor_work_areas(), scale);
         self.windows.detach(drag.tab_id, fitted);
     }
 
@@ -777,19 +893,17 @@ impl ImageMozApp {
         let Some((window, files)) = self.drag_out.take() else { return };
         let hwnd = self.windows.get(window).and_then(|w| w.hwnd).or_else(platform::foreground_own_window);
         let Some(hwnd) = hwnd.filter(|_| platform::primary_button_down()) else { return };
-        if let Err(e) = platform::drag_files(hwnd, &files) {
-            self.notify(ctx, window, format!("Glisser impossible : {e}"));
+        match platform::drag_files(hwnd, &files) {
+            Ok(end) => self.dragged_out = Some((files, end)),
+            Err(e) => self.notify(ctx, window, format!("Glisser impossible : {e}")),
         }
-        self.dragged_out = Some((files, Instant::now()));
         ctx.request_repaint();
     }
 
     fn begin_frame(&mut self, ctx: &Context) {
-        self.closing.clear();
         for window in self.windows.iter_mut() {
             window.geometry = None;
         }
-        self.handle_forwarded(ctx);
         self.pump(ctx);
         self.poll_copy(ctx);
         self.expire_toast(ctx);
@@ -842,8 +956,7 @@ impl ImageMozApp {
     fn handle_input(&mut self, ctx: &Context) {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         for path in dropped {
-            let own = self.dragged_out.as_ref().is_some_and(|(files, at)| at.elapsed() < OWN_DROP_FOR && files.contains(&path));
-            if own {
+            if is_own_drop(self.dragged_out.as_ref(), &path) {
                 continue;
             }
             self.open_path(ctx, &path);
@@ -858,6 +971,8 @@ impl ImageMozApp {
             Some(TabShortcut::Scratchpads) => self.open_scratchpads_tab(ctx),
             Some(TabShortcut::CloseActive) => self.close_tab(ctx, self.windows.state(self.cur).active),
             Some(TabShortcut::Cycle(delta)) => {
+                // Without `Cmd`, egui reads `Ctrl+Maj+Tab` as `Maj+Tab` and moves its focus too.
+                ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
                 self.windows.state_mut(self.cur).cycle(delta);
                 ctx.request_repaint();
             }
@@ -888,17 +1003,10 @@ impl ImageMozApp {
                     zoom -= 1;
                 }
             }
-            // Raw events, not zoom_delta(): egui smooths the wheel over several frames.
-            for event in &i.events {
-                if let egui::Event::MouseWheel { delta, modifiers, .. } = event
-                    && browsing
-                    && modifiers.command
-                    && delta.y != 0.0
-                {
-                    zoom += delta.y.signum() as i32;
-                }
+            if browsing {
+                zoom += zoom_steps(&i.events, &mut self.zoom_rest);
             }
-            (layout, i.key_pressed(Key::F5), zoom)
+            (layout, shortcuts::rescan_pressed(i), zoom)
         });
         if let Some(kind) = layout
             && kind != self.config.layout
@@ -929,44 +1037,10 @@ impl ImageMozApp {
             self.handle_preview_keys(ctx);
             return;
         }
-        if ctx.egui_wants_keyboard_input() || tab.library.is_empty() || tab.gallery.order().is_empty() {
+        if tab.library.is_empty() || tab.gallery.order().is_empty() {
             return;
         }
-        let action = ctx.input_mut(|i| {
-            let m = i.modifiers;
-            if m.command {
-                let fresh_space = fresh_press(i, Key::Space);
-                if !m.shift && !m.alt && i.consume_key(m, Key::Space) && fresh_space {
-                    return Some(KeyAction::OpenWindow);
-                }
-                // egui-winit turns Ctrl+C into Event::Copy and emits no key event for it.
-                let copy = i.events.iter().any(|e| matches!(e, egui::Event::Copy));
-                if m.shift || !copy {
-                    return None;
-                }
-                return Some(if m.alt { KeyAction::CopyPaths } else { KeyAction::CopyFiles });
-            }
-            if m.alt {
-                return None;
-            }
-            for (key, dir) in [
-                (Key::ArrowLeft, Dir::Left),
-                (Key::ArrowRight, Dir::Right),
-                (Key::ArrowUp, Dir::Up),
-                (Key::ArrowDown, Dir::Down),
-            ] {
-                if i.key_pressed(key) {
-                    i.consume_key(m, key);
-                    return Some(KeyAction::Move(dir, m.shift));
-                }
-            }
-            let fresh_space = fresh_press(i, Key::Space);
-            if !m.shift && i.consume_key(m, Key::Space) && fresh_space {
-                return Some(KeyAction::Open);
-            }
-            (!m.shift && i.key_pressed(Key::P)).then_some(KeyAction::Pin)
-        });
-        match action {
+        match gallery_keys(ctx) {
             Some(KeyAction::Move(dir, extend)) => {
                 if let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() {
                     tab.move_focus(dir, extend);
@@ -986,16 +1060,13 @@ impl ImageMozApp {
     }
 
     fn handle_preview_keys(&mut self, ctx: &Context) {
-        if ctx.egui_wants_keyboard_input() {
-            return;
-        }
         let media = self
             .windows
             .state(self.cur)
             .active_tab()
             .and_then(|t| t.preview.as_ref())
             .is_some_and(PreviewState::has_player);
-        match ctx.input_mut(|i| preview_action(i, media, true)) {
+        match preview_keys(ctx, media) {
             Some(PreviewAction::CopyFiles) => self.copy_files(ctx),
             Some(PreviewAction::CopyPaths) => self.copy_paths(ctx),
             Some(PreviewAction::Detach) => self.open_viewer(ctx),
@@ -1020,12 +1091,7 @@ impl ImageMozApp {
     fn open_viewer(&mut self, ctx: &Context) {
         let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() else { return };
         let Some(index) = tab.preview.as_ref().map(|p| p.index).or_else(|| tab.focus_id()) else { return };
-        let files: Vec<ViewerFile> = tab
-            .gallery
-            .order()
-            .iter()
-            .map(|path| (absolute(path), tab.library.get(path).map_or_else(String::new, |e| e.rel_dir.clone())))
-            .collect();
+        let Some((files, index)) = tab.viewer_files(index) else { return };
         // Dropped before the viewer opens, so that the file is never played twice.
         let previous = tab.preview.take();
         let Some(viewer) = Viewer::open(ctx, files, index) else {
@@ -1043,7 +1109,7 @@ impl ImageMozApp {
         let taken: Vec<WindowBounds> =
             self.windows.iter().filter(|w| w.viewer.is_some()).filter_map(|w| w.bounds).collect();
         let wanted = geometry::cascade(self.config.viewer_bounds?, &taken, self.scale);
-        Some(geometry::fit_to_monitors(wanted, &platform::monitor_work_areas(), self.scale))
+        Some(fit(wanted, &platform::monitor_work_areas(), self.scale))
     }
 
     /// Closes the current window; the last one takes the app with it.
@@ -1183,7 +1249,7 @@ impl ImageMozApp {
         if files.is_empty() {
             return;
         }
-        let focus = tab.and_then(|tab| tab.focus_id().map(|i| tab.gallery.order()[i].clone()));
+        let focus = tab.and_then(|tab| tab.listed(tab.focus_id()?).cloned());
         let preview = viewer.map(|v| &v.preview).or_else(|| tab?.preview.as_ref());
         match copy_bitmap(preview, focus) {
             CopyBitmap::Ready(bitmap) => self.finish_copy(ctx, self.cur, files, Some(bitmap)),
@@ -1231,7 +1297,7 @@ impl ImageMozApp {
         if paths.is_empty() {
             return;
         }
-        let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
+        let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(platform::LINE_BREAK);
         let message = match platform::copy_text(&text) {
             Ok(()) => "Chemins copiés".to_string(),
             Err(e) => format!("Copie impossible : {e}"),
@@ -1279,7 +1345,7 @@ impl ImageMozApp {
                 };
                 self.notify(&ctx, self.cur, message);
             }
-            Some(scratchpads_ui::RowEvent::Reveal(path)) => platform::reveal_in_explorer(&path),
+            Some(scratchpads_ui::RowEvent::Reveal(path)) => platform::reveal_in_file_manager(&path),
             None => {}
         }
     }
@@ -1299,14 +1365,22 @@ impl ImageMozApp {
                 FolderIssue::Missing => "Dossier introuvable",
                 FolderIssue::Unreadable => "Dossier inaccessible",
             };
-            self.open_requested |= message(ui, &format!("{what} : {}", tab.root.display()), true);
+            self.open_requested |= message(ui, &format!("{what} : {}", tab.root.display()), Some("Ouvrir"));
             return;
         }
         if tab.library.is_empty() {
             tab.selection.clear();
             tab.order_snapshot.1.clear();
-            let text = if tab.is_scanning() { "Chargement…" } else { "Aucune image dans ce dossier" };
-            message(ui, text, false);
+            // Nothing to select yet, but acting here still gives up on a file asked for.
+            tab.resolve_pending_select(ui.ctx());
+            if tab.is_scanning() {
+                message(ui, "Chargement…", None);
+            } else if !tab.recursive || self.config.ignored_folders.is_empty() {
+                message(ui, "Aucune image dans ce dossier", None);
+            } else if message(ui, "Aucune image en dehors des dossiers ignorés", Some("Voir les dossiers ignorés")) {
+                toolbar::open_ignored(ui.ctx());
+                ui.ctx().request_repaint();
+            }
             return;
         }
         let view = gallery::View {
@@ -1334,7 +1408,20 @@ impl ImageMozApp {
         if out.config_changed {
             self.config_dirty = true;
         }
+        if let Some(pattern) = out.ignore
+            && self.config.add_ignored(&pattern)
+        {
+            self.config_dirty = true;
+            ui.ctx().request_repaint();
+        }
     }
+}
+
+/// Whether `path` comes from our own drag out, still running or just over.
+fn is_own_drop(dragged: Option<&(Vec<PathBuf>, DragEnd)>, path: &Path) -> bool {
+    dragged.is_some_and(|(files, end)| {
+        end.ended_at().is_none_or(|at| at.elapsed() < OWN_DROP_FOR) && files.iter().any(|file| file == path)
+    })
 }
 
 /// The bitmap that goes on the clipboard next to the files.
@@ -1427,7 +1514,7 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
     }
     if let Some(id) = out.double_clicked {
         tab.selection.click(id);
-        if let Some(path) = tab.gallery.order().get(id) {
+        if let Some(path) = tab.listed(id) {
             platform::open_default(&absolute(path));
         }
     }
@@ -1437,24 +1524,24 @@ fn apply_tile_events(tab: &mut Tab, out: &gallery::Output) {
         tab.selection.click(id);
     }
     if let Some(id) = out.reveal
-        && let Some(path) = tab.gallery.order().get(id)
+        && let Some(path) = tab.listed(id)
     {
-        platform::reveal_in_explorer(&absolute(path));
+        platform::reveal_in_file_manager(&absolute(path));
     }
 }
 
-/// A centered heading; returns true when its "Ouvrir" button was clicked.
-fn message(ui: &mut egui::Ui, text: &str, with_open: bool) -> bool {
-    let mut open = false;
+/// A centred line, with a button under it when `action` names one; true when it was pressed.
+fn message(ui: &mut egui::Ui, text: &str, action: Option<&str>) -> bool {
+    let mut pressed = false;
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() / 3.0).max(0.0));
         ui.heading(text);
-        if with_open {
+        if let Some(action) = action {
             ui.add_space(12.0);
-            open = ui.button("Ouvrir").clicked();
+            pressed = ui.button(action).clicked();
         }
     });
-    open
+    pressed
 }
 
 impl ImageMozApp {
@@ -1640,6 +1727,8 @@ impl ImageMozApp {
 
         if events.config_changed || pads_events.settings_changed {
             self.touch_config();
+            // A new ignore list reaches the tabs at the start of the next frame.
+            ctx.request_repaint();
         }
         if pads_events.refresh || pads_events.sources_changed || (self.focus_regained.remove(&id) && on_scratchpads) {
             self.scan_scratchpads(&ctx, id);
@@ -1678,7 +1767,7 @@ impl ImageMozApp {
         self.paint_drag_ghost(&ctx, screen);
     }
 
-    /// Debug log of where each tab sits on screen (physical pixels), whenever it changes.
+    /// Debug log of where each tab sits on screen (desktop units), whenever it changes.
     /// The end-to-end suite reads it because secondary windows are not reachable through UI Automation.
     fn log_tab_layout(&mut self, id: WindowId) {
         if !log::log_enabled!(log::Level::Debug) {
@@ -1707,7 +1796,34 @@ impl ImageMozApp {
         }
     }
 
+    /// eframe skips `ui` when no window is visible, then closes every window that pass did not show,
+    /// so they are shown from `logic`.
+    fn keep_hidden_windows(&mut self, ctx: &Context) {
+        let unseen = ctx.input(|i| i.raw.viewports.values().all(|v| v.visible() == Some(false)));
+        if !platform::KEEPS_HIDDEN_WINDOWS || !unseen {
+            return;
+        }
+        for id in self.windows.ids().into_iter().filter(|id| *id != ROOT) {
+            self.show_secondary(ctx, id);
+        }
+    }
+
     fn show_secondary(&mut self, ctx: &Context, id: WindowId) {
+        let exists = ctx.input(|i| i.raw.viewports.contains_key(&viewport_id(id)));
+        let root_blocks = self.root_window.is_some_and(platform::blocks_window_creation);
+        self.root_restore_asked &= root_blocks;
+        match secondary_step(exists, root_blocks, self.root_restore_asked) {
+            Secondary::Show => {}
+            Secondary::RestoreRoot => {
+                self.root_restore_asked = true;
+                if let Some(root) = self.root_window {
+                    platform::raise_window(root);
+                }
+                ctx.request_repaint();
+                return;
+            }
+            Secondary::Wait => return,
+        }
         let Some(window) = self.windows.get(id) else { return };
         let title = match &window.viewer {
             Some(viewer) => format!("{} — {APP_NAME}", viewer.name()),
@@ -1719,6 +1835,13 @@ impl ImageMozApp {
 }
 
 impl eframe::App for ImageMozApp {
+    /// Runs even when no window is drawn (minimized, other desktop): an open request must bring it back.
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.handle_forwarded(ctx);
+        // After the forwarded paths, which may have added a window.
+        self.keep_hidden_windows(ctx);
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.begin_frame(&ctx);
@@ -1773,7 +1896,6 @@ mod tests {
         assert_eq!(fresh_space_per_pass(3), [true, false, false]);
     }
 
-    /// What the shortcut parser makes of one key press with Ctrl (and optionally Shift) held.
     fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
         egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
     }
@@ -1814,12 +1936,89 @@ mod tests {
         assert_eq!(action_for(Key::U, none, true, true), Some(PreviewAction::ToggleUp));
     }
 
+    /// The keys that open the detached viewer on this system.
+    fn detach_chord() -> (Key, Modifiers) {
+        if cfg!(target_os = "macos") { (Key::Enter, platform_cmd()) } else { (Key::Space, platform_ctrl()) }
+    }
+
     #[test]
-    fn only_a_window_preview_detaches_with_ctrl_space() {
-        let ctrl = Modifiers::COMMAND;
+    fn only_a_window_preview_detaches_with_its_chord() {
+        let ((key, detach), shift) = (detach_chord(), Modifiers::SHIFT);
         for media in [false, true] {
-            assert_eq!(action_for(Key::Space, ctrl, media, true), Some(PreviewAction::Detach));
-            assert_eq!(action_for(Key::Space, ctrl, media, false), None);
+            assert_eq!(action_for(key, detach, media, true), Some(PreviewAction::Detach));
+            assert_eq!(action_for(key, detach, media, false), None);
+            assert_eq!(action_for(key, detach | shift, media, true), None);
+            if cfg!(target_os = "macos") {
+                let (cmd, ctrl) = (platform_cmd(), platform_ctrl());
+                for (key, taken) in [
+                    (Key::Enter, Modifiers::NONE),
+                    (Key::Enter, ctrl),
+                    (Key::Enter, cmd | Modifiers::ALT),
+                    (Key::Enter, cmd | ctrl),
+                    (Key::Space, Modifiers::ALT),
+                    (Key::Space, cmd),
+                    (Key::Space, ctrl),
+                ] {
+                    assert_eq!(action_for(key, taken, media, true), None, "{taken:?} {key:?}");
+                }
+            }
+        }
+    }
+
+    /// What egui-winit reports for the Ctrl key and for the Windows or Cmd one.
+    fn platform_ctrl() -> Modifiers {
+        let command = !cfg!(target_os = "macos");
+        Modifiers { ctrl: true, command, ..Modifiers::NONE }
+    }
+
+    fn platform_cmd() -> Modifiers {
+        if cfg!(target_os = "macos") { Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE } } else { platform_ctrl() }
+    }
+
+    /// What the gallery and a preview make of the detach chord, a field holding the focus or not.
+    fn detach_keys(typing: bool) -> (Option<KeyAction>, Option<PreviewAction>) {
+        let ctx = Context::default();
+        let mut text = String::new();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let field = ui.text_edit_singleline(&mut text);
+            if typing {
+                field.request_focus();
+            }
+        });
+        let (key, modifiers) = detach_chord();
+        let events = vec![key_event(key, modifiers)];
+        let mut found = (None, None);
+        let _ = ctx.run_ui(egui::RawInput { events, modifiers, ..Default::default() }, |ui| {
+            found = (gallery_keys(ui.ctx()), preview_keys(ui.ctx(), false));
+            ui.text_edit_singleline(&mut text);
+        });
+        found
+    }
+
+    #[test]
+    fn no_viewer_opens_while_a_field_has_the_focus() {
+        assert_eq!(detach_keys(false).0, Some(KeyAction::OpenWindow));
+        assert_eq!(detach_keys(true), (None, None));
+    }
+
+    #[test]
+    fn option_space_opens_nothing_in_the_gallery_on_a_mac() {
+        let alt = Modifiers::ALT;
+        let raw = egui::RawInput { events: vec![key_event(Key::Space, alt)], modifiers: alt, ..Default::default() };
+        let mut action = None;
+        let _ = Context::default().run_ui(raw, |ui| action = gallery_keys(ui.ctx()));
+        assert_eq!(action, None);
+    }
+
+    #[test]
+    fn ctrl_alone_opens_nothing_in_the_gallery() {
+        let ctrl = platform_ctrl();
+        for key in [Key::Space, Key::ArrowRight, Key::P] {
+            let raw = egui::RawInput { events: vec![key_event(key, ctrl)], modifiers: ctrl, ..Default::default() };
+            let mut action = None;
+            let _ = Context::default().run_ui(raw, |ui| action = gallery_keys(ui.ctx()));
+            let detach = key == Key::Space && !cfg!(target_os = "macos");
+            assert_eq!(action, detach.then_some(KeyAction::OpenWindow), "Ctrl+{key:?}");
         }
     }
 
@@ -1863,12 +2062,7 @@ mod tests {
         assert!(!info.meta.contains("1024") && !info.meta.contains('×'), "{}", info.meta);
     }
 
-    fn shortcut_for(key: Key, shift: bool, plain: bool) -> Option<TabShortcut> {
-        let modifiers = if plain {
-            Modifiers::NONE
-        } else {
-            Modifiers { ctrl: true, command: true, shift, ..Modifiers::NONE }
-        };
+    fn shortcut_with(key: Key, modifiers: Modifiers) -> Option<TabShortcut> {
         let event = egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
         let raw = egui::RawInput { events: vec![event], modifiers, ..Default::default() };
         let mut found = None;
@@ -1878,16 +2072,58 @@ mod tests {
 
     #[test]
     fn tab_shortcuts_need_ctrl_and_tell_shift_apart() {
-        assert_eq!(shortcut_for(Key::Tab, false, false), Some(TabShortcut::Cycle(1)));
-        assert_eq!(shortcut_for(Key::Tab, true, false), Some(TabShortcut::Cycle(-1)));
-        assert_eq!(shortcut_for(Key::T, false, false), Some(TabShortcut::New));
-        assert_eq!(shortcut_for(Key::W, false, false), Some(TabShortcut::CloseActive));
-        assert_eq!(shortcut_for(Key::S, true, false), Some(TabShortcut::Scratchpads));
-        assert_eq!(shortcut_for(Key::S, false, false), None);
+        let (cmd, shift) = (platform_cmd(), Modifiers::SHIFT);
+        let switch = if cfg!(target_os = "macos") { platform_ctrl() } else { cmd };
+        assert_eq!(shortcut_with(Key::Tab, switch), Some(TabShortcut::Cycle(1)));
+        assert_eq!(shortcut_with(Key::Tab, switch | shift), Some(TabShortcut::Cycle(-1)));
+        assert_eq!(shortcut_with(Key::T, cmd), Some(TabShortcut::New));
+        assert_eq!(shortcut_with(Key::W, cmd), Some(TabShortcut::CloseActive));
+        assert_eq!(shortcut_with(Key::S, cmd | shift), Some(TabShortcut::Scratchpads));
+        assert_eq!(shortcut_with(Key::S, cmd), None);
         for key in [Key::Tab, Key::T, Key::W, Key::Num1, Key::P, Key::Space] {
-            assert_eq!(shortcut_for(key, false, true), None, "{key:?} without Ctrl");
+            assert_eq!(shortcut_with(key, Modifiers::NONE), None, "{key:?} without Ctrl");
         }
-        assert_eq!(shortcut_for(Key::P, false, false), None);
+        assert_eq!(shortcut_with(Key::P, cmd), None);
+        if cfg!(target_os = "macos") {
+            assert_eq!(shortcut_with(Key::Tab, cmd), None, "Cmd+Tab switches apps");
+            assert_eq!(shortcut_with(Key::Space, cmd), None);
+            for key in [Key::T, Key::W] {
+                assert_eq!(shortcut_with(key, platform_ctrl()), None, "Ctrl+{key:?} belongs to text fields");
+            }
+        }
+    }
+
+    fn wheel(unit: egui::MouseWheelUnit, y: f32, modifiers: Modifiers) -> egui::Event {
+        egui::Event::MouseWheel { unit, delta: vec2(0.0, y), phase: egui::TouchPhase::Move, modifiers }
+    }
+
+    #[test]
+    fn a_trackpad_zooms_one_step_per_notch() {
+        use egui::MouseWheelUnit::{Line, Point};
+        let mut rest = 0.0;
+        let points = |y| wheel(Point, y, Modifiers::COMMAND);
+        assert_eq!(zoom_steps(&[points(15.0)], &mut rest), 0);
+        assert_eq!(zoom_steps(&[points(15.0), points(15.0)], &mut rest), 1);
+        assert_eq!(zoom_steps(&[points(-120.0)], &mut rest), -2);
+        let mut rest = 0.0;
+        assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::COMMAND)], &mut rest), 1);
+        assert_eq!(zoom_steps(&[wheel(Line, 3.0, Modifiers::NONE)], &mut rest), 0);
+    }
+
+    #[test]
+    fn a_reversed_trackpad_zoom_drops_the_part_step() {
+        let mut rest = 0.0;
+        let mut points = |y| zoom_steps(&[wheel(egui::MouseWheelUnit::Point, y, Modifiers::COMMAND)], &mut rest);
+        assert_eq!([points(36.0), points(-30.0), points(-10.0)], [0, 0, -1]);
+    }
+
+    #[test]
+    fn a_window_is_not_created_while_the_root_cannot_open_one() {
+        assert_eq!(secondary_step(false, true, false), Secondary::RestoreRoot);
+        // Asked once: a root that does not come back must not be asked on every pass.
+        assert_eq!(secondary_step(false, true, true), Secondary::Wait);
+        assert_eq!(secondary_step(true, true, false), Secondary::Show);
+        assert_eq!(secondary_step(false, false, false), Secondary::Show);
     }
 
     #[test]
@@ -1901,9 +2137,182 @@ mod tests {
     }
 
     #[test]
+    fn our_own_files_are_ignored_while_and_just_after_they_are_dragged() {
+        let (file, other) = (PathBuf::from("/a.png"), Path::new("/b.png"));
+        let dragged = (vec![file.clone()], DragEnd::default());
+        assert!(is_own_drop(Some(&dragged), &file), "the drop comes before the end of the drag");
+        assert!(!is_own_drop(Some(&dragged), other));
+        dragged.1.finish();
+        assert!(is_own_drop(Some(&dragged), &file));
+        assert!(!is_own_drop(None, &file));
+    }
+
+    /// The app without any native window; its config and thumbnail cache live under `dir`.
+    fn app_in(ctx: &Context, dir: &Path) -> ImageMozApp {
+        let cache = crate::thumbs::DiskCache::open(dir.join("cache")).unwrap();
+        ImageMozApp {
+            config: Config::default(),
+            config_path: dir.join("config.json"),
+            config_dirty: false,
+            last_save: None,
+            thumbs: Thumbs::with_cache(ctx, cache),
+            windows: Windows::default(),
+            cur: ROOT,
+            drag: None,
+            drag_out: None,
+            dragged_out: None,
+            icon: None,
+            scale: 1.0,
+            root_scale: 1.0,
+            closing: Vec::new(),
+            open_requested: false,
+            toast: None,
+            native_theme: HashMap::new(),
+            had_focus: HashMap::new(),
+            focus_regained: HashSet::new(),
+            pending_copy: None,
+            instance: None,
+            published_target: 0,
+            root_window: None,
+            root_restore_asked: false,
+            zoom_rest: 0.0,
+            restore_focus: None,
+            restore_raised: false,
+            render_state: None,
+            model_renderer: None,
+        }
+    }
+
+    #[test]
+    fn acting_on_an_empty_folder_gives_up_on_the_file_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("empty");
+        std::fs::create_dir(&folder).unwrap();
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folder.clone());
+        while app.windows.state(ROOT).tabs[0].is_scanning() {
+            app.pump(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Asked for, written, and not yet reported by the watcher.
+        let late = folder.join("late.png");
+        std::fs::write(&late, b"x").unwrap();
+        app.windows.state_mut(ROOT).tabs[0].select_when_listed(late.clone());
+        let wheel = wheel(egui::MouseWheelUnit::Point, 50.0, Modifiers::NONE);
+        let raw = egui::RawInput { events: vec![wheel], ..Default::default() };
+        let _ = ctx.run_ui(raw, |ui| app.central(ui));
+
+        while app.windows.state(ROOT).tabs[0].library.is_empty() {
+            app.pump(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        for _ in 0..3 {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| app.central(ui));
+        }
+        assert_eq!(app.windows.state(ROOT).tabs[0].selection.focus(), None);
+    }
+
+    #[test]
+    fn a_restore_does_not_cover_the_window_of_the_folder_asked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["a", "b"].map(|name| dir.path().join(name));
+        folders.iter().for_each(|f| std::fs::create_dir(f).unwrap());
+        let ctx = Context::default();
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folders[0].clone());
+        let mut other = WindowState::default();
+        other.open_folder(&ctx, &app.config, folders[1].clone());
+        let active = app.windows.add(other, None);
+        app.restore_focus = Some((active, Instant::now()));
+
+        let shown = app.open_asked(&ctx, OpenTarget::from_path(&folders[0]));
+        assert_eq!((shown, app.windows.last_active()), (ROOT, ROOT));
+        assert_eq!(app.restore_focus.map(|(want, _)| want), Some(ROOT));
+    }
+
+    #[test]
+    fn a_window_closed_while_none_is_drawn_closes_once_with_the_next_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = Context::default();
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_scratchpads();
+        let [closed, kept] = [(); 2].map(|_| {
+            let mut state = WindowState::default();
+            state.open_scratchpads();
+            app.windows.add(state, None)
+        });
+        // What two `logic` passes leave behind, each having seen the same request.
+        app.closing = vec![closed, closed];
+        app.begin_frame(&ctx);
+        app.end_frame(&ctx);
+        assert_eq!(app.windows.ids(), [ROOT, kept]);
+    }
+
+    #[test]
+    fn switching_tabs_leaves_the_keyboard_focus_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let folders = ["a", "b"].map(|name| dir.path().join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("x.png"), b"x").unwrap();
+        }
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut app = app_in(&ctx, dir.path());
+        for folder in &folders {
+            app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folder.clone());
+        }
+        let frame = |app: &mut ImageMozApp, events: Vec<egui::Event>, modifiers| {
+            app.pump(&ctx);
+            let screen_rect = Some(egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0)));
+            let raw = egui::RawInput { events, modifiers, screen_rect, ..Default::default() };
+            let _ = ctx.run_ui(raw, |ui| app.show_window(ui, ROOT));
+        };
+        let press = |app: &mut ImageMozApp, key, modifiers| {
+            frame(app, vec![key_event(key, modifiers)], modifiers);
+            let mut release = key_event(key, modifiers);
+            if let egui::Event::Key { pressed, .. } = &mut release {
+                *pressed = false;
+            }
+            frame(app, vec![release], modifiers);
+            frame(app, Vec::new(), Modifiers::NONE);
+        };
+        while app.windows.state(ROOT).tabs.iter().any(|t| t.is_scanning()) {
+            frame(&mut app, Vec::new(), Modifiers::NONE);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        frame(&mut app, Vec::new(), Modifiers::NONE);
+
+        let forward = if cfg!(target_os = "macos") { platform_ctrl() } else { platform_cmd() };
+        let back = forward | Modifiers::SHIFT;
+        for switches in [&[forward, back][..], &[back], &[back, back], &[forward, forward]] {
+            for &modifiers in switches {
+                press(&mut app, Key::Tab, modifiers);
+                assert_eq!(ctx.memory(|m| m.focused()), None, "{switches:?}");
+            }
+        }
+        press(&mut app, Key::ArrowRight, Modifiers::NONE);
+        assert_eq!(app.windows.state(ROOT).active_tab().unwrap().selection.focus(), Some(0));
+
+        // A focused widget keeps the focus, and Tab alone still walks on from it.
+        press(&mut app, Key::Tab, Modifiers::NONE);
+        let first = ctx.memory(|m| m.focused());
+        assert!(first.is_some());
+        press(&mut app, Key::Tab, back);
+        assert_eq!(ctx.memory(|m| m.focused()), first);
+        press(&mut app, Key::Tab, Modifiers::NONE);
+        assert!(ctx.memory(|m| m.focused()).is_some_and(|id| Some(id) != first));
+    }
+
+    #[test]
     fn title_names_the_app_and_the_active_folder() {
         assert_eq!(window_title(None), "Image Moz");
-        assert_eq!(window_title(Some(Path::new(r"D:\Pics"))), "Pics — Image Moz");
-        assert_eq!(window_title(Some(Path::new(r"\\wsl.localhost\Ubuntu\home\me\img"))), "img — Image Moz");
+        let native = |path: &str| PathBuf::from(path.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        assert_eq!(window_title(Some(&native(r"D:\Pics"))), "Pics — Image Moz");
+        assert_eq!(window_title(Some(&native(r"\\wsl.localhost\Ubuntu\home\me\img"))), "img — Image Moz");
     }
 }

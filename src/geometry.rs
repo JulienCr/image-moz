@@ -1,11 +1,11 @@
-//! Pure geometry for tab drags and window placement; no widgets and no Win32, so it is testable.
+//! Pure geometry for tab drags and window placement; no widgets and no OS calls, so it is testable.
+//!
+//! Screen coordinates are in desktop units: physical pixels on Windows, points on macOS.
 
 use eframe::egui::{Pos2, Rect, pos2};
 
 use crate::config::WindowBounds;
 
-/// Window frame that surrounds the inner size at 100% scale: side borders plus the title bar.
-const FRAME_PX: (i32, i32) = (16, 39);
 /// Where a detached window puts the cursor, from its outer top-left, at 100% scale.
 const DETACH_GRAB_PX: (f32, f32) = (80.0, 46.0);
 
@@ -19,7 +19,7 @@ pub fn reorder_target(from: usize, insertion: usize) -> usize {
     if insertion > from { insertion - 1 } else { insertion }
 }
 
-/// Maps a screen-space cursor in physical pixels to a window's own point space.
+/// Maps a screen-space cursor in desktop units to a window's own point space.
 pub fn to_local(cursor_px: Pos2, inner_origin_px: Pos2, scale: f32) -> Pos2 {
     pos2((cursor_px.x - inner_origin_px.x) / scale, (cursor_px.y - inner_origin_px.y) / scale)
 }
@@ -29,9 +29,9 @@ pub fn to_local(cursor_px: Pos2, inner_origin_px: Pos2, scale: f32) -> Pos2 {
 pub struct BarGeometry {
     pub bar: Rect,
     pub tabs: Vec<Rect>,
-    /// Top-left of the window's drawing area, in screen pixels.
+    /// Top-left of the window's drawing area, in desktop units.
     pub origin_px: Pos2,
-    /// Physical pixels per point of that window; it differs between monitors.
+    /// Desktop units per point of that window; on Windows it differs between monitors.
     pub scale: f32,
 }
 
@@ -56,7 +56,7 @@ pub fn drop_target<K: Copy>(
     bars.iter().filter(|(key, _)| allowed(*key)).find_map(|(key, bar)| Some((*key, bar.drop_index(cursor_px)?)))
 }
 
-/// A monitor work area in physical pixels.
+/// A screen rectangle, such as a monitor's work area, in desktop units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PxRect {
     pub left: i32,
@@ -96,12 +96,14 @@ fn scaled(px: i32, scale: f32) -> i32 {
 }
 
 /// Keeps a stored window on the monitor it overlaps most; one on no monitor loses its position.
-pub fn fit_to_monitors(saved: WindowBounds, work: &[PxRect], scale: f32) -> Fitted {
+///
+/// `frame` is what a window adds around its inner size, at 100% scale.
+pub fn fit_to_monitors(saved: WindowBounds, work: &[PxRect], scale: f32, frame: (i32, i32)) -> Fitted {
     let size = (saved.width.max(1), saved.height.max(1));
     let Some(primary) = work.first() else {
         return Fitted { position: Some((saved.x, saved.y)), size };
     };
-    let (frame_w, frame_h) = (scaled(FRAME_PX.0, scale), scaled(FRAME_PX.1, scale));
+    let (frame_w, frame_h) = (scaled(frame.0, scale), scaled(frame.1, scale));
     let shrink = |monitor: &PxRect| {
         let w = (size.0 as i32).min((monitor.width() - frame_w).max(1));
         let h = (size.1 as i32).min((monitor.height() - frame_h).max(1));
@@ -183,6 +185,7 @@ mod tests {
     }
 
     const SCREEN: PxRect = PxRect { left: 0, top: 0, right: 1920, bottom: 1040 };
+    const FRAME: (i32, i32) = (16, 39);
 
     #[test]
     fn insertion_index_is_the_gap_nearest_the_cursor() {
@@ -245,28 +248,28 @@ mod tests {
 
     #[test]
     fn a_window_on_screen_is_left_alone() {
-        let fitted = fit_to_monitors(bounds(100, 80, 1200, 800), &[SCREEN], 1.0);
+        let fitted = fit_to_monitors(bounds(100, 80, 1200, 800), &[SCREEN], 1.0, FRAME);
         assert_eq!(fitted, Fitted { position: Some((100, 80)), size: (1200, 800) });
     }
 
     #[test]
     fn a_window_hanging_off_an_edge_is_pulled_back_in() {
-        let fitted = fit_to_monitors(bounds(1500, 900, 1200, 800), &[SCREEN], 1.0);
+        let fitted = fit_to_monitors(bounds(1500, 900, 1200, 800), &[SCREEN], 1.0, FRAME);
         assert_eq!(fitted.size, (1200, 800));
         assert_eq!(fitted.position, Some((1920 - 1200 - 16, 1040 - 800 - 39)));
     }
 
     #[test]
     fn a_window_on_an_unplugged_monitor_loses_its_position() {
-        let fitted = fit_to_monitors(bounds(2500, 100, 1000, 700), &[SCREEN], 1.0);
+        let fitted = fit_to_monitors(bounds(2500, 100, 1000, 700), &[SCREEN], 1.0, FRAME);
         assert_eq!(fitted, Fitted { position: None, size: (1000, 700) });
-        let above = fit_to_monitors(bounds(100, -3000, 1000, 700), &[SCREEN], 1.0);
+        let above = fit_to_monitors(bounds(100, -3000, 1000, 700), &[SCREEN], 1.0, FRAME);
         assert_eq!(above.position, None);
     }
 
     #[test]
     fn a_window_larger_than_the_monitor_shrinks_to_fit() {
-        let fitted = fit_to_monitors(bounds(0, 0, 5000, 4000), &[SCREEN], 1.0);
+        let fitted = fit_to_monitors(bounds(0, 0, 5000, 4000), &[SCREEN], 1.0, FRAME);
         assert_eq!(fitted.size, (1920 - 16, 1040 - 39));
         assert_eq!(fitted.position, Some((0, 0)));
     }
@@ -274,19 +277,26 @@ mod tests {
     #[test]
     fn a_monitor_left_of_the_primary_keeps_negative_coordinates() {
         let left = PxRect { left: -1920, top: 0, right: 0, bottom: 1080 };
-        let fitted = fit_to_monitors(bounds(-1500, 50, 1000, 600), &[SCREEN, left], 1.0);
+        let fitted = fit_to_monitors(bounds(-1500, 50, 1000, 600), &[SCREEN, left], 1.0, FRAME);
         assert_eq!(fitted.position, Some((-1500, 50)));
     }
 
     #[test]
     fn frame_allowance_follows_the_scale() {
-        let fitted = fit_to_monitors(bounds(1000, 600, 1000, 800), &[SCREEN], 2.0);
+        let fitted = fit_to_monitors(bounds(1000, 600, 1000, 800), &[SCREEN], 2.0, FRAME);
         assert_eq!(fitted.position, Some((1920 - 1000 - 32, 1040 - 800 - 78)));
     }
 
     #[test]
+    fn a_window_flush_with_two_edges_stays_there_under_the_frame_it_has() {
+        let flush = bounds(1920 - 700, 1040 - 532, 700, 500);
+        let fitted = fit_to_monitors(flush, &[SCREEN], 1.0, (0, 32));
+        assert_eq!(fitted, Fitted { position: Some((1220, 508)), size: (700, 500) });
+    }
+
+    #[test]
     fn unknown_monitors_trust_the_stored_bounds() {
-        let fitted = fit_to_monitors(bounds(-40, 7, 900, 500), &[], 1.0);
+        let fitted = fit_to_monitors(bounds(-40, 7, 900, 500), &[], 1.0, FRAME);
         assert_eq!(fitted, Fitted { position: Some((-40, 7)), size: (900, 500) });
     }
 

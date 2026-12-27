@@ -1,4 +1,5 @@
 use std::collections::{HashSet, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
@@ -169,8 +170,7 @@ fn worker(
             Work::Probe(job) => {
                 let outcome = guarded(&job, || match formats::dimensions(&job.path) {
                     Ok(dims) => ThumbOutcome::Dims(dims),
-                    Err(formats::DecodeError::NoPreview) => ThumbOutcome::NoPreview,
-                    Err(_) => ThumbOutcome::Failed,
+                    Err(e) => failed(&job.path, true, e),
                 });
                 (job, true, outcome)
             }
@@ -209,17 +209,27 @@ fn guarded(job: &ThumbJob, f: impl FnOnce() -> ThumbOutcome) -> ThumbOutcome {
     })
 }
 
+/// What a tile is told when its file gives nothing; a failed probe is not worth a log line.
+fn failed(path: &Path, is_probe: bool, error: formats::DecodeError) -> ThumbOutcome {
+    match error {
+        formats::DecodeError::NoPreview => ThumbOutcome::NoPreview,
+        formats::DecodeError::Unavailable(reason) => ThumbOutcome::Unavailable(reason),
+        e => {
+            if !is_probe {
+                log::warn!("thumbnail decode failed for {}: {e}", path.display());
+            }
+            ThumbOutcome::Failed
+        }
+    }
+}
+
 fn make_thumb(cache: &DiskCache, job: &ThumbJob) -> ThumbOutcome {
     if let Some(thumb) = cache.get(job.key) {
         return ThumbOutcome::Ready(thumb);
     }
     let decoded = match formats::decode(&job.path) {
         Ok(decoded) => decoded,
-        Err(formats::DecodeError::NoPreview) => return ThumbOutcome::NoPreview,
-        Err(e) => {
-            log::warn!("thumbnail decode failed for {}: {e}", job.path.display());
-            return ThumbOutcome::Failed;
-        }
+        Err(e) => return failed(&job.path, false, e),
     };
     let orig_dims = decoded.image.dimensions();
     // `thumbnail` upscales small images, so only call it when shrinking.
@@ -241,7 +251,6 @@ fn make_thumb(cache: &DiskCache, job: &ThumbJob) -> ThumbOutcome {
 mod tests {
     use super::*;
     use crate::thumbs::key_for;
-    use std::path::Path;
     use std::time::{Duration, Instant};
 
     fn job(path: &Path) -> ThumbJob {
@@ -267,6 +276,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn wait_many(p: &ThumbPipeline, count: usize) -> Vec<ThumbResult> {
         let start = Instant::now();
         let mut results = Vec::new();
@@ -315,6 +325,7 @@ mod tests {
         assert_eq!(next(MAX_VIDEOS - 1), Some("a.mp4".into()), "order is kept below the limit");
     }
 
+    #[cfg(windows)]
     #[test]
     fn more_videos_than_the_limit_all_get_a_thumbnail() {
         let dir = tempfile::tempdir().unwrap();
@@ -444,6 +455,15 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_format_keeps_its_reason() {
+        let unavailable = || formats::DecodeError::Unavailable("x".into());
+        for is_probe in [false, true] {
+            let outcome = failed(Path::new("a.mp4"), is_probe, unavailable());
+            assert!(matches!(outcome, ThumbOutcome::Unavailable(reason) if reason == "x"));
+        }
+    }
+
+    #[test]
     fn pipeline_reports_no_preview() {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("a.blend");
@@ -456,6 +476,7 @@ mod tests {
         assert!(matches!(wait_one(&p).outcome, ThumbOutcome::NoPreview));
     }
 
+    #[cfg(windows)]
     #[test]
     fn video_and_audio_thumbs_keep_their_duration_through_the_cache() {
         let media = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/media");

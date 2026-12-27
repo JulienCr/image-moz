@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Event, FontId, MouseWheelUnit, PointerButton, Rect, Response, Sense, TextureHandle, Ui,
+    Align2, Color32, CursorIcon, Event, FontId, MouseWheelUnit, Rect, Response, Sense, TextureHandle, Ui,
     Vec2, pos2,
 };
 use eframe::egui_wgpu::RenderState;
@@ -10,9 +10,10 @@ use super::preview_chrome as chrome;
 use super::theme;
 use super::{media_bar, waveform};
 use crate::formats::{self, MediaKind};
-use crate::media::Volume;
+use crate::media::{self, Volume};
 use crate::model::gpu::ModelRenderer;
 use crate::preview::{MediaMode, PreviewState, ViewTransform, fit_area};
+use crate::shortcuts;
 
 /// Space kept around a fitted image, below the banner.
 pub(super) const FIT_MARGIN: f32 = 8.0;
@@ -134,6 +135,9 @@ fn paint_content(
 }
 
 fn error_text(path: &Path, message: &str) -> String {
+    if message == media::NOT_YET {
+        return message.to_owned();
+    }
     let what = match formats::kind(path) {
         Some(MediaKind::Model) => "Modèle",
         Some(MediaKind::Video) => "Vidéo",
@@ -143,7 +147,7 @@ fn error_text(path: &Path, message: &str) -> String {
     format!("{what} illisible : {message}")
 }
 
-/// Middle drag orbits, Shift + middle drag pans, the wheel dollies; the left button does nothing.
+/// A drag with a [`shortcuts::MODEL_DRAG`] button orbits, or pans with Shift; the wheel dollies.
 fn show_model(ui: &mut Ui, response: &Response, rect: Rect, state: &mut PreviewState, gpu: Gpu, blocked: bool) {
     let painter = ui.painter_at(rect);
     let Some((rs, renderer)) = gpu else {
@@ -153,7 +157,7 @@ fn show_model(ui: &mut Ui, response: &Response, rect: Rect, state: &mut PreviewS
     };
     let Some(model) = &mut state.model else { return };
     let view = fit_area(rect, chrome::BANNER_H, 0.0);
-    if response.dragged_by(PointerButton::Middle) {
+    if shortcuts::MODEL_DRAG.iter().any(|&button| response.dragged_by(button)) {
         let shift = ui.input(|i| i.modifiers.shift);
         let delta = response.drag_delta();
         if shift {
@@ -206,6 +210,13 @@ mod tests {
         assert_eq!(error_text(Path::new("a.png"), "bad"), "Image illisible : bad");
         assert_eq!(error_text(Path::new("a.mp4"), "bad"), "Vidéo illisible : bad");
         assert_eq!(error_text(Path::new("a.wav"), "bad"), "Son illisible : bad");
+    }
+
+    #[test]
+    fn media_not_available_yet_is_not_called_unreadable() {
+        for path in ["a.mp4", "a.wav"] {
+            assert_eq!(error_text(Path::new(path), media::NOT_YET), "Lecture pas encore disponible sur Mac");
+        }
     }
 
     #[test]

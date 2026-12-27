@@ -1,4 +1,4 @@
-//! Claude Code scratchpad folders (Windows and WSL) linked to the session that owns them.
+//! Claude Code scratchpad folders (Windows, WSL or this Mac) linked to the session that owns them.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
@@ -28,6 +28,7 @@ pub enum SourceFilter {
     Wsl,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl SourceFilter {
     fn includes(self, origin: Origin) -> bool {
         matches!((self, origin), (Self::Both, _) | (Self::Windows, Origin::Windows) | (Self::Wsl, Origin::Wsl))
@@ -47,6 +48,22 @@ pub struct ScratchpadSettings {
 pub enum Origin {
     Windows,
     Wsl,
+    #[cfg(target_os = "macos")]
+    Mac,
+}
+
+/// Whether there are several sources to choose from and to tell apart.
+pub const HAS_SOURCES: bool = cfg!(not(target_os = "macos"));
+
+impl Origin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Windows => "Windows",
+            Self::Wsl => "WSL",
+            #[cfg(target_os = "macos")]
+            Self::Mac => "Mac",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +137,7 @@ fn claude_config_dir() -> Option<PathBuf> {
     Some(directories::BaseDirs::new()?.home_dir().join(".claude"))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn windows_source() -> Source {
     Source {
         origin: Origin::Windows,
@@ -129,6 +147,7 @@ fn windows_source() -> Source {
 }
 
 /// Names of the running WSL distributions; empty when WSL is absent or stopped.
+#[cfg(not(target_os = "macos"))]
 fn running_distros() -> Vec<String> {
     let mut command = std::process::Command::new("wsl.exe");
     command.args(["-l", "--running", "-q"]).stdin(std::process::Stdio::null());
@@ -169,9 +188,14 @@ pub fn restorable(path: &Path, running: impl FnOnce() -> Vec<String>) -> bool {
 
 /// [`restorable`] against the distributions that run now.
 pub fn restorable_now(path: &Path) -> bool {
-    restorable(path, running_distros)
+    #[cfg(target_os = "macos")]
+    let running = Vec::new;
+    #[cfg(not(target_os = "macos"))]
+    let running = running_distros;
+    restorable(path, running)
 }
 
+#[cfg(not(target_os = "macos"))]
 fn wsl_source(distro: &str) -> Option<Source> {
     let root = PathBuf::from(format!(r"\\wsl.localhost\{distro}"));
     let temp_dirs: Vec<PathBuf> =
@@ -184,6 +208,7 @@ fn wsl_source(distro: &str) -> Option<Source> {
 }
 
 /// The sources `filter` allows; WSL is silently left out when it is absent or not running.
+#[cfg(not(target_os = "macos"))]
 pub fn discover(filter: SourceFilter) -> Vec<Source> {
     let mut sources = Vec::new();
     if filter.includes(Origin::Windows) {
@@ -193,6 +218,19 @@ pub fn discover(filter: SourceFilter) -> Vec<Source> {
         sources.extend(running_distros().iter().filter_map(|d| wsl_source(d)));
     }
     sources
+}
+
+/// This Mac, the only source: the stored filter is for Windows and WSL.
+#[cfg(target_os = "macos")]
+pub fn discover(_: SourceFilter) -> Vec<Source> {
+    use std::os::unix::fs::MetadataExt;
+    let Some(dirs) = directories::BaseDirs::new() else { return Vec::new() };
+    let Ok(home) = fs::metadata(dirs.home_dir()) else { return Vec::new() };
+    vec![Source {
+        origin: Origin::Mac,
+        temp_dirs: vec![PathBuf::from(format!("/private/tmp/claude-{}", home.uid()))],
+        project_dirs: claude_config_dir().map(|d| d.join("projects")).into_iter().collect(),
+    }]
 }
 
 fn is_uuid(name: &str) -> bool {
@@ -218,7 +256,8 @@ fn describe(dir: &Path) -> (SystemTime, usize) {
     let mut newest = fs::metadata(dir).and_then(|m| m.modified()).unwrap_or(UNIX_EPOCH);
     let mut count = 0;
     if let Ok(read) = fs::read_dir(dir) {
-        for entry in read.flatten() {
+        // The Finder drops its view settings in every folder it shows.
+        for entry in read.flatten().filter(|e| e.file_name() != ".DS_Store") {
             count += 1;
             if let Ok(t) = entry.metadata().and_then(|m| m.modified()) {
                 newest = newest.max(t);
@@ -699,6 +738,19 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_holding_only_the_finder_file_is_empty() {
+        let fx = Fixture::new();
+        fx.write("tmp/claude/s/555555555555/scratchpad/.DS_Store", "x");
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        let file = fx.path("tmp/claude/s/555555555555/scratchpad/.DS_Store");
+        fs::File::options().write(true).open(file).unwrap().set_modified(later).unwrap();
+        let rows = fx.scan();
+        let row = row(&rows, "555555555555");
+        assert!(row.is_empty());
+        assert!(row.modified < later, "nor does it date the folder");
+    }
+
+    #[test]
     fn rows_come_newest_first() {
         let fx = populated();
         let file = fx.path("tmp/claude/s/111111111111/scratchpad/b.txt");
@@ -738,6 +790,19 @@ mod tests {
         assert!(!restorable(stopped, Vec::new));
         assert_eq!(wsl_distro(Path::new(r"\\WSL$\Ubuntu\tmp")).as_deref(), Some("Ubuntu"));
         assert_eq!(wsl_distro(Path::new(r"D:\dev")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_mac_has_one_source_whatever_the_stored_filter() {
+        use std::os::unix::fs::MetadataExt;
+        let home = directories::BaseDirs::new().unwrap().home_dir().to_owned();
+        let uid = fs::metadata(&home).unwrap().uid();
+        let sources = discover(SourceFilter::Wsl);
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].origin, Origin::Mac);
+        assert_eq!(sources[0].temp_dirs, [PathBuf::from(format!("/private/tmp/claude-{uid}"))]);
+        assert_eq!(sources[0].project_dirs, [claude_config_dir().unwrap().join("projects")]);
     }
 
     #[test]

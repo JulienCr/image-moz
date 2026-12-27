@@ -199,7 +199,7 @@ déplace. Le bouton du milieu garde son rôle. Windows ne change pas.
 | Action | Windows | macOS |
 |---|---|---|
 | Onglet suivant / précédent | `Ctrl+Tab` / `Ctrl+Maj+Tab` | identique (`Cmd+Tab` change d'app) |
-| Visualiseur détaché | `Ctrl+Espace` | `Option+Espace` (`Cmd+Espace` ouvre Spotlight) |
+| Visualiseur détaché | `Ctrl+Espace` | `Cmd+Entrée` (changé le 2026-12-27 : `Option+Espace` est souvent pris par un lanceur) |
 | Rescan | `F5` | `F5` et `Cmd+R` |
 
 Les libellés affichés suivent le système : « Cmd+T », « Finder », et

@@ -23,18 +23,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      # The runner has no audio device, no Ogg decoder and a broken AVIF codec.
+      # The runner has no audio device, no Ogg decoder, a broken AVIF codec and no dependable HEIC one.
       # The two seeking tests are flaky there, see issue #7.
       # Run these on a real Windows machine: a plain `cargo test` includes them.
       - run: >-
           cargo test --locked -- --exact
           --skip formats::tests::decode_avif_when_the_codec_is_installed
+          --skip formats::tests::decode_heic_when_the_codec_is_installed
           --skip formats::tests::decode_audio_returns_a_waveform_and_dimensions_skip_reading
-          --skip media::player::tests::audio_files_play_without_frames
-          --skip media::player::tests::toggle_pauses_and_resumes
-          --skip media::reader::tests::waveform_draws_loud_then_silent_halves
-          --skip media::player::tests::seeking_back_after_the_end_stays_paused_there
-          --skip media::player::tests::seeking_while_paused_shows_the_new_frame_and_keeps_the_position
+          --skip media::windows::engine::tests::audio_files_play_without_frames
+          --skip media::windows::engine::tests::toggle_pauses_and_resumes
+          --skip media::windows::reader::tests::waveform_draws_loud_then_silent_halves
+          --skip media::windows::engine::tests::seeking_back_after_the_end_stays_paused_there
+          --skip media::windows::engine::tests::seeking_while_paused_shows_the_new_frame_and_keeps_the_position
           --skip preview::tests::a_sound_shows_its_waveform_and_a_deleted_file_stops_playing
           --skip preview::tests::a_video_container_without_picture_behaves_as_a_sound
           --skip ui::media_bar::tests::clicking_the_waveform_seeks_a_sound
@@ -47,6 +48,23 @@ jobs:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
       # No `-D warnings`: the runner's Rust is not pinned, so new lints would break CI.
+      - run: cargo clippy --locked --all-targets
+
+  test-macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+
+  clippy-macos:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      # No `-D warnings`, as on Windows.
       - run: cargo clippy --locked --all-targets
 
   installer:

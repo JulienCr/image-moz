@@ -1,12 +1,13 @@
 # image-moz — spécification
 
-Visionneuse d'images de bureau pour Windows : elle affiche le contenu d'un
+Visionneuse d'images de bureau pour Windows et macOS : elle affiche le contenu d'un
 dossier en grille et se met à jour dès qu'un fichier y apparaît, change ou
 disparaît. Cas d'usage d'origine : suivre en direct un dossier où un outil
 (Blender, un script, un agent) dépose des rendus, par exemple
 `C:\Users\julie\AppData\Local\Temp\claude\…\scratchpad`.
 
-Décisions issues d'un grilling en trois rounds (2026-10-29).
+Décisions issues d'un grilling en trois rounds (2026-10-29). Le texte décrit la
+version Windows ; les écarts sur Mac sont au §18.
 
 ## 1. Socle
 
@@ -33,6 +34,20 @@ Décisions issues d'un grilling en trois rounds (2026-10-29).
     reçoit une image).
   - Une section se replie au clic sur son en-tête ; l'état replié est
     mémorisé par dossier.
+- **Lecture progressive** : à la première lecture d'un dossier, les images
+  s'affichent à mesure qu'elles sont trouvées. La barre d'état dit
+  « Analyse en cours… » tant que la lecture dure.
+- **Dossiers ignorés** : le mode récursif n'entre pas dans les dossiers dont le
+  nom correspond à un motif, et leurs changements sont sans effet.
+  - La liste vaut pour tous les dossiers ouverts. `*` est le seul joker, la casse
+    est ignorée. `chrome-*` vise ce nom à toute profondeur ; `profiles/chrome-*`
+    exige en plus que le dossier parent s'appelle `profiles`.
+  - Le dossier ouvert n'est jamais ignoré lui-même.
+  - Bouton « Ignorés » (actif en mode récursif) : retirer un motif, ou en
+    ajouter un avec `Entrée`.
+  - Clic droit sur un en-tête de section : « Ignorer « … » » propose le dossier
+    avec son parent et, si le nom finit par un suffixe après `-` ou `_`, sa
+    famille (`profiles/chrome-*`, `chrome-*`).
 
 ## 3. Formats
 
@@ -146,7 +161,7 @@ compte.
 | `Ctrl+C` | copie **les fichiers** sélectionnés (format fichier, collable dans l'Explorateur) **et** le **bitmap** de l'image focus (collable dans Discord, Claude, etc.), sur le même presse-papier |
 | `Ctrl+Alt+C` | copie le ou les chemins absolus, un par ligne |
 | `Espace` | aperçu plein cadre (lecture d'un média, §17) |
-| `Ctrl+Espace` | visualiseur dans une fenêtre à part (§9) |
+| `Ctrl+Espace` (Mac : `Cmd+Entrée`) | visualiseur dans une fenêtre à part (§9) |
 | glisser une tuile | copie le fichier original (ou la sélection si la tuile en fait partie) vers une autre application |
 | `P` | épingle / désépingle |
 | `1` `2` `3` | grille / justified / bento |
@@ -168,7 +183,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 
 ### Visualiseur détaché
 
-- `Ctrl+Espace` (depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
+- `Ctrl+Espace` (sur Mac, `Cmd+Entrée` ; depuis la grille ou l'aperçu) ouvre l'image dans une nouvelle
   fenêtre, indépendante, avec les commandes de l'aperçu ; `Échap` ou `Espace` la
   ferme.
 - Ses flèches parcourent la liste de la grille telle qu'elle était à l'ouverture.
@@ -190,7 +205,7 @@ L'app est en **lecture seule** : aucune suppression, aucun renommage.
 
 Fichier de config (`%APPDATA%\image-moz\`) : session (fenêtres, onglets,
 onglet actif, position et taille des fenêtres), layout, taille, règle Bento, volume,
-position du visualiseur détaché (§9), réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
+dossiers ignorés (§2), position du visualiseur détaché (§9), réglages et onglets de l'onglet Scratchpads (§16), et par dossier : épingles, sections repliées, toggle récursif et tri.
 
 L'ancien champ `last_folder` est lu une fois (migration) : il devient l'unique
 onglet de la session si aucune session n'est enregistrée.
@@ -445,6 +460,31 @@ progression (clic ou glisser pour se déplacer), le temps et le volume.
 - Le volume et la coupure du son sont mémorisés dans la config.
 - Changer d'onglet met la lecture en pause.
 - Un fichier réécrit pendant la lecture est rechargé.
+
+## 18. macOS
+
+Les décisions du portage et leurs motifs sont dans
+[le document de conception](superpowers/specs/2026-12-24-macos-port-design.md).
+Ce qui change pour qui utilise l'app :
+
+| Sujet | Sur Mac | Conception |
+|---|---|---|
+| Cible | macOS 14 ou plus, Apple Silicon, Rust 1.92 ou plus | « Hors périmètre » |
+| Ouverture | `moz`, « Ouvrir avec », service du Finder sur un dossier, icône du Dock | « Ouverture de l'app » |
+| Fenêtres et copie | équivalents AppKit ; `Cmd+C`, `Cmd+Option+C`, glisser en copie seule | « Fenêtres et souris », « Presse-papier et glisser vers l'extérieur » |
+| Raccourcis et libellés | `Cmd` pour `Ctrl`, avec des exceptions | « Raccourcis et libellés » |
+| HEIC, HEIF, AVIF | décodés par macOS, rien à installer | « Formats, polices et cache » |
+| Modèles 3D | glisser fait tourner, `Maj` + glisser déplace | « Modèles 3D au trackpad » |
+| Scratchpads | ceux de ce Mac, sans choix de source | « Scratchpads » |
+| Surveillance | chemins ramenés à celui ouvert dans l'onglet | « Surveillance des dossiers » |
+| Distribution | app construite sur son Mac, sans notarisation ni téléchargement public | « Construction et installation » |
+
+Limites connues :
+
+- Les vidéos et les sons ne sont pas encore lus : la vignette et l'aperçu disent
+  « Lecture pas encore disponible sur Mac ». Copier, glisser et « Ouvrir »
+  fonctionnent. La lecture est prévue à l'étape 2 de la conception.
+- L'app n'a jamais été essayée sur deux écrans d'échelles différentes.
 
 ## Annexe — briques envisagées (à valider à l'implémentation)
 

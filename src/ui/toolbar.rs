@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 use std::time::SystemTime;
 
 use eframe::egui::{
-    Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Layout, Margin, Rect, Response,
-    RichText, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Tooltip, Ui, UiBuilder, epaint::Shape, pos2,
-    text::LayoutJob, vec2,
+    Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout, Margin, Popup,
+    PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Tooltip, Ui,
+    UiBuilder, epaint::Shape, pos2, text::LayoutJob, vec2,
 };
 
 use super::theme::{self, Palette, icons};
+use crate::shortcuts;
 use crate::config::{Config, FolderSettings, MAX_SIZE, MIN_SIZE};
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::{Filter, QuickCounts, SortOrder};
@@ -45,6 +46,18 @@ struct Responsive {
 const SORT_WIDTH: f32 = 100.0;
 const SORT_COMPACT_WIDTH: f32 = 52.0;
 const BENTO_ICON_WIDTH: f32 = 52.0;
+const IGNORED_WIDTH: f32 = 340.0;
+/// Past this height the patterns scroll, so that the field stays in the window.
+const IGNORED_LIST_HEIGHT: f32 = 280.0;
+
+fn ignored_popup() -> Id {
+    Id::new("ignored_popup")
+}
+
+/// Opens the popup of ignored folders, which hangs from its toolbar button.
+pub fn open_ignored(ctx: &eframe::egui::Context) {
+    Popup::open_id(ctx, ignored_popup());
+}
 /// Free space kept between the left groups and the slider/filter group.
 const GROUP_GAP: f32 = 16.0;
 
@@ -115,7 +128,7 @@ fn bento_width(r: &Responsive) -> f32 {
 }
 
 /// Width the left groups need with `r` applied, spacing included (measured within 15 px, over).
-fn left_group_width(ui: &Ui, r: &Responsive, bento: bool) -> f32 {
+fn left_group_width(ui: &Ui, r: &Responsive, bento: bool, ignored: &str) -> f32 {
     let label = |text| r.chip_labels.then_some(text);
     let open = if r.open_label {
         20.0 + text_width(ui, icons::FOLDER_OPEN, theme::icon_font(16.0)) + 6.0 + text_width(ui, "Ouvrir", medium())
@@ -125,10 +138,11 @@ fn left_group_width(ui: &Ui, r: &Responsive, bento: bool) -> f32 {
     let separator = if r.separators { 12.0 + 1.0 + 12.0 } else { 8.0 };
     let segmented = 4.0 + 3.0 * 32.0 + 2.0 * 2.0;
     let sort = if r.sort_label { SORT_WIDTH } else { SORT_COMPACT_WIDTH };
-    let gaps = (if bento { 12.0 } else { 11.0 }) - if r.separators { 0.0 } else { 4.0 };
+    let gaps = (if bento { 13.0 } else { 12.0 }) - if r.separators { 0.0 } else { 4.0 };
     open + CONTROL + 4.0 + separator
         + chip_width(ui, icons::TREE_STRUCTURE, 14.0, label("Récursif"))
         + chip_width(ui, icons::LIST, 14.0, label("À plat"))
+        + chip_width(ui, icons::MINUS, 14.0, r.chip_labels.then_some(ignored))
         + separator
         + segmented
         + 8.0
@@ -435,6 +449,63 @@ pub fn quick_row(ui: &mut Ui, filter: &mut Filter, counts: &QuickCounts, since: 
     }
 }
 
+fn ignored_label(count: usize) -> String {
+    if count == 0 { "Ignorés".to_owned() } else { format!("Ignorés {count}") }
+}
+
+/// The popup of ignored folders: one line per pattern and a field to add one; true when the list changed.
+fn ignored_list(ui: &mut Ui, config: &mut Config) -> bool {
+    let p = theme::palette(ui.ctx());
+    ui.set_width(IGNORED_WIDTH);
+    // Passes are counted per window, so is the last one the popup was shown in.
+    let shown = Id::new(("ignored_shown", ui.ctx().viewport_id()));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let just_opened = ui.data_mut(|d| d.get_temp::<u64>(shown)).is_none_or(|last| pass > last + 1);
+    ui.data_mut(|d| d.insert_temp(shown, pass));
+    let mut removed = None;
+    ScrollArea::vertical().max_height(IGNORED_LIST_HEIGHT).show(ui, |ui| {
+        for (i, pattern) in config.ignored_folders.iter().enumerate() {
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let x = Button { icon: icons::X, icon_size: 12.0, label: None, selected: false, filled: false };
+                    if button(ui, x).on_hover_text("Retirer").clicked() {
+                        removed = Some(i);
+                    }
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(Label::new(RichText::new(pattern).color(p.text)).truncate());
+                    });
+                });
+            });
+        }
+    });
+    let mut changed = removed.map(|i| config.ignored_folders.remove(i)).is_some();
+    let id = Id::new("ignored_draft");
+    // What was refused the last time the popup was open would be completed by the next typing.
+    let kept = if just_opened { None } else { ui.data_mut(|d| d.get_temp(id)) };
+    let mut draft: String = kept.unwrap_or_default();
+    let field = ui.add(
+        TextEdit::singleline(&mut draft)
+            // Fixed: an added pattern shifts automatic ids, and the field would lose the focus.
+            .id(Id::new("ignored_field"))
+            .hint_text("Nom de dossier, ex. : chrome-* ou profiles/chrome-*")
+            .desired_width(IGNORED_WIDTH - 8.0),
+    );
+    if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+        // A refused pattern stays in the field, to be corrected.
+        if config.add_ignored(&draft) {
+            draft.clear();
+            changed = true;
+        }
+        field.request_focus();
+    }
+    // A click on a remove button took the focus too.
+    if just_opened || removed.is_some() {
+        field.request_focus();
+    }
+    ui.data_mut(|d| d.insert_temp(id, draft));
+    changed
+}
+
 /// `folder` holds the active tab's settings; its controls are disabled when no tab is open.
 pub fn show(
     ui: &mut Ui,
@@ -446,8 +517,9 @@ pub fn show(
     let mut events = ToolbarEvents::default();
     let p = theme::palette(ui.ctx());
     let bento = config.layout == LayoutKind::Bento;
+    let ignored = ignored_label(config.ignored_folders.len());
     let narrow = fit(responsive(ui.ctx().viewport_rect().width()), ui.available_width(), |r| {
-        left_group_width(ui, r, bento) + GROUP_GAP + right_group_width(r)
+        left_group_width(ui, r, bento, &ignored) + GROUP_GAP + right_group_width(r)
     });
     let full = ui.available_rect_before_wrap();
     let right_rect = Rect::from_min_max(pos2(full.right() - right_group_width(&narrow), full.top()), full.max);
@@ -483,7 +555,7 @@ pub fn show(
             events.open = true;
         }
         let pads = Button { icon: icons::NOTE_PENCIL, icon_size: 16.0, label: None, selected: false, filled: false };
-        if button(ui, pads).on_hover_text("Scratchpads de Claude Code (Ctrl+Maj+S)").clicked() {
+        if button(ui, pads).on_hover_text(format!("Scratchpads de Claude Code ({})", shortcuts::SCRATCHPADS)).clicked() {
             events.scratchpads = true;
         }
         separator(ui, p, narrow.separators);
@@ -507,6 +579,13 @@ pub fn show(
                 if button(ui, flat).on_hover_text("À plat : une seule liste, sans regroupement par dossier").clicked() {
                     folder.flat = !folder.flat;
                 }
+                let label = narrow.chip_labels.then_some(ignored.as_str());
+                let chip = Button { icon: icons::MINUS, icon_size: 14.0, label, selected: false, filled: false };
+                let response = button(ui, chip).on_hover_text("Dossiers ignorés");
+                let popup = Popup::menu(&response).id(ignored_popup());
+                popup.close_behavior(PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+                    events.config_changed |= ignored_list(ui, config);
+                });
             });
         });
         separator(ui, p, narrow.separators);
@@ -570,7 +649,133 @@ pub fn show(
 
 #[cfg(test)]
 mod tests {
+    use eframe::egui::ViewportId;
+
     use super::*;
+
+    #[test]
+    fn the_ignored_popup_takes_the_keys_as_it_opens_and_keeps_them_after_each_addition() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        let mut settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut frame = |events: Vec<eframe::egui::Event>| {
+            let raw = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                show(ui, &mut config, &mut settings, &mut String::new(), true);
+            });
+            (config.ignored_folders.clone(), ctx.egui_wants_keyboard_input())
+        };
+        let enter = || eframe::egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let typed = |text: &str| eframe::egui::Event::Text(text.to_owned());
+        frame(Vec::new());
+        open_ignored(&ctx);
+        frame(Vec::new());
+        assert!(frame(Vec::new()).1, "the field has the focus as the popup opens");
+        for pattern in ["chrome-*", "cache"] {
+            frame(vec![typed(pattern)]);
+            frame(vec![enter()]);
+            frame(Vec::new());
+        }
+        assert_eq!(frame(Vec::new()), (vec!["chrome-*".to_owned(), "cache".to_owned()], true));
+    }
+
+    #[test]
+    fn the_ignored_popup_takes_the_keys_in_a_second_window_too() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        let mut settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut frame = |viewport: ViewportId, open: bool| {
+            let raw = eframe::egui::RawInput {
+                viewport_id: viewport,
+                viewports: std::iter::once((viewport, Default::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                ..Default::default()
+            };
+            let mut typing = false;
+            let _ = ctx.run_ui(raw, |ui| {
+                typing = ui.ctx().egui_wants_keyboard_input();
+                show(ui, &mut config, &mut settings, &mut String::new(), true);
+                if open {
+                    open_ignored(ui.ctx());
+                }
+            });
+            typing
+        };
+        // Many passes in the first window, its popup open, then a second window that is younger.
+        frame(ViewportId::ROOT, true);
+        for _ in 0..20 {
+            frame(ViewportId::ROOT, false);
+        }
+        assert!(frame(ViewportId::ROOT, false));
+        let second = ViewportId::from_hash_of("second");
+        frame(second, false);
+        frame(second, true);
+        frame(second, false);
+        assert!(frame(second, false), "the field has the focus there as well");
+    }
+
+    #[test]
+    fn a_refused_pattern_does_not_outlive_the_popup_it_was_typed_in() {
+        let ctx = eframe::egui::Context::default();
+        theme::install_fonts(&ctx);
+        let mut config = Config::default();
+        config.add_ignored("cache");
+        let mut settings = FolderSettings { recursive: true, ..FolderSettings::default() };
+        let mut frame = |events: Vec<eframe::egui::Event>| {
+            let raw = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(1400.0, 900.0))),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(raw, |ui| {
+                show(ui, &mut config, &mut settings, &mut String::new(), true);
+            });
+            config.ignored_folders.clone()
+        };
+        let key = |key| eframe::egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
+        let typed = |text: &str| eframe::egui::Event::Text(text.to_owned());
+        let open = |frame: &mut dyn FnMut(Vec<eframe::egui::Event>) -> Vec<String>| {
+            open_ignored(&ctx);
+            frame(Vec::new());
+            frame(Vec::new());
+        };
+        frame(Vec::new());
+        open(&mut frame);
+        // A duplicate is refused and stays, to be corrected.
+        frame(vec![typed("cache")]);
+        frame(vec![key(Key::Enter)]);
+        frame(vec![typed("-2")]);
+        frame(vec![key(Key::Enter)]);
+        assert_eq!(frame(Vec::new()), ["cache", "cache-2"]);
+        frame(vec![typed("cache")]);
+        frame(vec![key(Key::Enter)]);
+        frame(vec![key(Key::Escape)]);
+        frame(Vec::new());
+        frame(Vec::new());
+
+        open(&mut frame);
+        frame(vec![typed("tmp")]);
+        frame(vec![key(Key::Enter)]);
+        assert_eq!(frame(Vec::new()), ["cache", "cache-2", "tmp"]);
+    }
 
     #[test]
     fn slider_value_and_knob_position_round_trip() {

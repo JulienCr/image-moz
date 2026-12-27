@@ -31,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
+use super::DragEnd;
 use crate::geometry::PxRect;
 
 const CF_UNICODETEXT: u32 = 13;
@@ -50,6 +51,9 @@ pub enum PlatformError {
     #[error("clipboard format not available")]
     FormatMissing,
 }
+
+/// Between two lines of copied text.
+pub const LINE_BREAK: &str = "\r\n";
 
 struct ClipboardGuard;
 
@@ -261,7 +265,7 @@ fn file_data_object(files: &[PathBuf]) -> Result<IDataObject, PlatformError> {
 /// Runs a copy-only drag of `files` out of the window `hwnd` until the button comes up.
 ///
 /// Blocks in a modal loop, on the thread that initialized OLE.
-pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
+pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<DragEnd, PlatformError> {
     let object = file_data_object(files)?;
     let hwnd = to_handle(hwnd);
     let dragged = unsafe { SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY) };
@@ -274,7 +278,9 @@ pub fn drag_files(hwnd: isize, files: &[PathBuf]) -> Result<(), PlatformError> {
         }
     }
     dragged?;
-    Ok(())
+    let end = DragEnd::default();
+    end.finish();
+    Ok(end)
 }
 
 /// Opens `path` with its default application; failures are logged, never raised.
@@ -298,7 +304,7 @@ pub fn open_default(path: &Path) {
 }
 
 /// Shows `path` selected in Explorer. Explorer exits with 1 even on success, so the code is ignored.
-pub fn reveal_in_explorer(path: &Path) {
+pub fn reveal_in_file_manager(path: &Path) {
     let arg = format!("/select,\"{}\"", path.display());
     if let Err(e) = std::process::Command::new("explorer.exe")
         .raw_arg(arg)
@@ -402,6 +408,29 @@ pub fn primary_button_down() -> bool {
 /// Opts the process into per-monitor DPI before any window exists; winit does the same later.
 pub fn enable_dpi_awareness() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Not tracked: the window creation guard is macOS only.
+pub fn root_window(_cc: &eframe::CreationContext) -> Option<isize> {
+    None
+}
+
+/// Never reported on Windows, which behaves as eframe does.
+pub fn blocks_window_creation(_root: isize) -> bool {
+    false
+}
+
+/// What a window adds around its inner size at 100% scale: side borders plus the title bar.
+pub fn window_frame() -> (i32, i32) {
+    (16, 39)
+}
+
+/// Off: Windows behaves as eframe does, see `ImageMozApp::keep_hidden_windows`.
+pub const KEEPS_HIDDEN_WINDOWS: bool = false;
+
+/// Desktop units (physical pixels) per egui point.
+pub fn desktop_scale(pixels_per_point: f32) -> f32 {
+    pixels_per_point
 }
 
 /// Pixels per point a freshly created window starts with.

@@ -15,13 +15,16 @@ use eframe::egui::{
 
 use super::theme::{self, Palette, icons};
 use super::status;
+use crate::shortcuts;
 use crate::formats;
-use crate::config::{self, Config};
+use crate::ignored;
+use crate::config::Config;
 use crate::layout::{self, BentoRule, Layout, LayoutItem, LayoutKind, LayoutSection};
 use crate::library::{Entry, Filter, FsChange, Library, QuickCounts, Section, SortOrder};
+use crate::paths::fold;
 use crate::selection::Selection;
 use crate::thumbs::{
-    DiskCache, ThumbJob, ThumbKey, ThumbOutcome, ThumbPipeline, ThumbResult, key_for,
+    DiskCache, ThumbJob, ThumbKey, ThumbOutcome, ThumbPipeline, ThumbResult,
 };
 
 const MIN_TEXTURES: usize = 400;
@@ -29,6 +32,12 @@ const TEXTURE_SLACK: usize = 64;
 const UPLOADS_PER_FRAME: usize = 16;
 const HIGHLIGHT: Duration = Duration::from_millis(1500);
 const DIMS_RELAYOUT_EVERY: Duration = Duration::from_millis(150);
+/// A relayout dearer than this is spaced out: data keeps arriving faster than it can be laid out.
+const CHEAP_RELAYOUT: Duration = Duration::from_millis(8);
+/// Time left between two such relayouts, as a multiple of what one costs.
+const RELAYOUT_SPACING: u32 = 8;
+/// Time per frame spent applying finished thumbnail jobs.
+const POLL_BUDGET: Duration = Duration::from_millis(4);
 const TILE_RADIUS: u8 = 3;
 /// Loading placeholder to image cross-fade.
 const FADE_SECS: f32 = 0.12;
@@ -148,6 +157,8 @@ pub struct Output {
     pub reveal: Option<usize>,
     /// A collapse toggle changed `config.folders`.
     pub config_changed: bool,
+    /// A pattern picked from a section header's menu.
+    pub ignore: Option<String>,
 }
 
 static NEXT_GALLERY_ID: AtomicU64 = AtomicU64::new(1);
@@ -204,6 +215,8 @@ pub struct Gallery {
     sections: Vec<Section>,
     sig: Option<LayoutSig>,
     last_layout: Instant,
+    /// How long the last relayout took.
+    layout_cost: Duration,
     layout: Layout,
     order: Vec<PathBuf>,
     items: Vec<TileItem>,
@@ -239,7 +252,7 @@ fn root_name(root: &Path) -> String {
 }
 
 fn collapse_key(rel_dir: &str) -> String {
-    if rel_dir.is_empty() { ".".to_string() } else { rel_dir.to_lowercase() }
+    if rel_dir.is_empty() { ".".to_string() } else { fold(rel_dir) }
 }
 
 fn fit(rect: Rect, size: Vec2) -> Rect {
@@ -326,6 +339,11 @@ fn paint_pill(painter: &Painter, right: f32, top: f32, pill: &Pill) -> Rect {
     rect
 }
 
+const BADGE_MARGIN: f32 = 6.0;
+const BADGE_H: f32 = 18.0;
+/// Height at the bottom of a tile that its badge covers.
+const BADGE_STRIP: f32 = BADGE_MARGIN + BADGE_H;
+
 /// Format label at the bottom-left corner of a tile.
 fn draw_badge(painter: &Painter, tile: Rect, label: &str, p: &Palette) {
     let format = TextFormat {
@@ -336,8 +354,8 @@ fn draw_badge(painter: &Painter, tile: Rect, label: &str, p: &Palette) {
     };
     let galley = painter.layout_job(LayoutJob::single_section(label.to_string(), format));
     let rect = Rect::from_min_size(
-        pos2(tile.left() + 6.0, tile.bottom() - 6.0 - 18.0),
-        vec2(galley.size().x + 12.0, 18.0),
+        pos2(tile.left() + BADGE_MARGIN, tile.bottom() - BADGE_STRIP),
+        vec2(galley.size().x + 12.0, BADGE_H),
     );
     painter.rect_filled(rect, CornerRadius::same(4), p.badge_bg);
     painter.galley(pos2(rect.min.x + 6.0, rect.center().y - galley.size().y / 2.0), galley, Color32::WHITE);
@@ -366,18 +384,49 @@ fn draw_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, w
     }
 }
 
+/// [`draw_note`] for a sentence, wrapped to `rect`; returns where it went, `None` if it cannot fit.
+fn draw_wrapped_note(painter: &Painter, rect: Rect, glyph: &str, glyph_color: Color32, note: &str, note_color: Color32) -> Option<Rect> {
+    let tiny = rect.width().min(rect.height()) < 64.0;
+    let size = if tiny { 20.0 } else { 28.0 };
+    let icon = painter.layout_no_wrap(glyph.to_string(), theme::icon_font(size), glyph_color);
+    let width = (rect.width() - 8.0).max(1.0);
+    let mut job = LayoutJob::simple(note.to_string(), FontId::proportional(11.5), note_color, width);
+    job.halign = egui::Align::Center;
+    let text = painter.layout_job(job);
+    let icon_h = icon.size().y;
+    let with_note = !tiny && icon_h + 8.0 + text.size().y <= rect.height();
+    let total = icon_h + if with_note { 8.0 + text.size().y } else { 0.0 };
+    let top = rect.center().y - total / 2.0;
+    painter.galley(pos2(rect.center().x - icon.size().x / 2.0, top), icon, glyph_color);
+    with_note.then(|| {
+        let at = pos2(rect.center().x, top + icon_h + 8.0);
+        let drawn = text.rect.translate(at.to_vec2());
+        painter.galley(at, text, note_color);
+        drawn
+    })
+}
+
+fn unavailable_glyph(path: &Path) -> &'static str {
+    match formats::kind(path) {
+        Some(formats::MediaKind::Video) => icons::PLAY,
+        Some(formats::MediaKind::Audio) => icons::SPEAKER_HIGH,
+        _ => icons::IMAGE,
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Placeholder {
+enum Placeholder<'a> {
     Loading,
     Unreadable,
     NoPreview,
+    Unavailable { glyph: &'static str, reason: &'a str },
 }
 
-struct TileLook {
+struct TileLook<'a> {
     texture: Option<(TextureId, Vec2)>,
     /// Image opacity, 0 to 1, during the fade-in.
     fade: f32,
-    placeholder: Placeholder,
+    placeholder: Placeholder<'a>,
     badge: Option<Cow<'static, str>>,
     hovered: bool,
     selected: bool,
@@ -387,7 +436,7 @@ struct TileLook {
     arrival: Option<f32>,
 }
 
-fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
+fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook<'_>, p: &Palette) {
     let radius = CornerRadius::same(TILE_RADIUS);
     painter.rect_filled(rect, radius, p.tile_placeholder);
     match (look.texture, look.placeholder) {
@@ -399,6 +448,11 @@ fn draw_tile(painter: &Painter, rect: Rect, look: &TileLook, p: &Palette) {
         (None, Placeholder::NoPreview) => {
             let dim = p.text_weak.gamma_multiply(0.7);
             draw_note(painter, rect, icons::CUBE, dim, "pas d'aperçu", p.text_weak);
+        }
+        (None, Placeholder::Unavailable { glyph, reason }) => {
+            let dim = p.text_weak.gamma_multiply(0.7);
+            let strip = if look.badge.is_some() { BADGE_STRIP } else { 0.0 };
+            draw_wrapped_note(painter, rect.with_max_y(rect.bottom() - strip), glyph, dim, reason, p.text_weak);
         }
         (None, Placeholder::Loading) => {}
     }
@@ -521,6 +575,9 @@ fn tooltip_ui(ui: &mut Ui, entry: &Entry, texture: Option<(TextureId, Vec2)>, re
         if recursive && !entry.rel_dir.is_empty() {
             ui.label(RichText::new(&entry.rel_dir).size(12.0).color(p.text_weak));
         }
+        if let Some(reason) = &entry.unavailable {
+            ui.label(RichText::new(reason).size(12.0).color(p.text_weak));
+        }
     });
 }
 
@@ -548,6 +605,12 @@ impl Thumbs {
             probes: Requests::default(),
             near_tiles: HashMap::new(),
         }
+    }
+
+    /// Takes the finished jobs not applied yet and returns how many there were.
+    #[cfg(test)]
+    pub(crate) fn drain_results(&mut self) -> usize {
+        self.backlog.drain(..).count() + self.pipeline.try_iter().len()
     }
 
     /// Drops the texture and the disk entry of `key` so its next request renders from the source.
@@ -597,16 +660,17 @@ impl Thumbs {
     pub fn poll(&mut self, ctx: &Context, tabs: &mut [(&mut Library, &mut Gallery)]) {
         self.backlog.extend(self.pipeline.try_iter());
         let mut uploads = 0;
+        let started = Instant::now();
         while let Some(front) = self.backlog.front() {
             let is_ready = matches!(front.outcome, ThumbOutcome::Ready(_));
-            if is_ready && uploads >= UPLOADS_PER_FRAME {
+            if (is_ready && uploads >= UPLOADS_PER_FRAME) || started.elapsed() > POLL_BUDGET {
                 break;
             }
             let Some(result) = self.backlog.pop_front() else { break };
             let mut claimed = false;
             for (library, gallery) in tabs.iter_mut() {
                 let current = library.get_mut(&result.path);
-                let Some(entry) = current.filter(|e| key_for(&e.path, e.mtime, e.size) == result.key) else {
+                let Some(entry) = current.filter(|e| e.thumb_key == result.key) else {
                     continue;
                 };
                 claimed = true;
@@ -614,6 +678,7 @@ impl Thumbs {
                     ThumbOutcome::Ready(thumb) => {
                         entry.error = false;
                         entry.no_preview = false;
+                        entry.unavailable = None;
                         entry.triangles = thumb.triangles;
                         entry.duration = thumb.duration;
                         Some(thumb.orig_dims)
@@ -621,6 +686,10 @@ impl Thumbs {
                     ThumbOutcome::Dims(dims) => Some(*dims),
                     ThumbOutcome::Failed => {
                         entry.error = true;
+                        None
+                    }
+                    ThumbOutcome::Unavailable(reason) => {
+                        entry.unavailable = Some(reason.clone());
                         None
                     }
                     ThumbOutcome::NoPreview => {
@@ -669,6 +738,7 @@ impl Gallery {
             sections: Vec::new(),
             sig: None,
             last_layout: Instant::now(),
+            layout_cost: Duration::ZERO,
             layout: Layout::default(),
             order: Vec::new(),
             items: Vec::new(),
@@ -689,6 +759,13 @@ impl Gallery {
     /// Names this gallery's requests in the shared `Thumbs`; stable for the tab's life.
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Whether tile `id` is within the last drawn viewport.
+    #[cfg(test)]
+    pub(crate) fn is_on_screen(&self, id: usize) -> bool {
+        let (top, bottom) = (self.scroll_y, self.scroll_y + self.viewport_h);
+        self.layout.tiles.iter().any(|t| t.id == id && t.rect.max.y > top && t.rect.min.y < bottom)
     }
 
     pub fn layout(&self) -> &Layout {
@@ -730,6 +807,8 @@ impl Gallery {
             return;
         }
         self.filter = filter;
+        // The user asked: lay it out at once.
+        self.sig = None;
         self.library_changed();
         self.scroll_to_top();
     }
@@ -738,11 +817,21 @@ impl Gallery {
         self.set_filter(Filter::default());
     }
 
-    /// Chip counts over the whole library, recomputed when it changes or the day rolls over.
+    /// The layout does not show the latest library yet.
+    pub fn is_stale(&self) -> bool {
+        self.sig.is_none_or(|s| s.lib != self.lib_version)
+    }
+
+    /// Chip counts over the whole library, recomputed with the layout or when the day rolls over.
     pub fn quick_counts(&mut self, library: &Library, since: SystemTime) -> &QuickCounts {
-        let stale = self.quick_counts.as_ref().is_none_or(|(v, s, _)| *v != self.lib_version || *s != since);
+        // An emptied library is not laid out any more, so its counts cannot wait for a layout.
+        let version = match self.sig {
+            Some(sig) if !library.is_empty() => sig.lib,
+            _ => self.lib_version,
+        };
+        let stale = self.quick_counts.as_ref().is_none_or(|(v, s, _)| *v != version || *s != since);
         if stale {
-            self.quick_counts = Some((self.lib_version, since, library.quick_counts(since)));
+            self.quick_counts = Some((version, since, library.quick_counts(since)));
         }
         self.quick_counts.as_ref().map(|(_, _, c)| c).expect("set above")
     }
@@ -761,11 +850,10 @@ impl Gallery {
         self.probe_dirty = true;
     }
 
-    /// The folder is re-read: rebuild from scratch. Textures stay, they are keyed by file state.
+    /// The folder is re-read: rebuild from scratch. Listing its files again renews their thumbnails.
     pub fn reset(&mut self, thumbs: &mut Thumbs) {
         thumbs.set_wanted(self.id, Vec::new());
         thumbs.set_probe(self.id, Vec::new());
-        thumbs.pipeline.forget_all();
         self.last_wanted = None;
         self.sections_key = None;
         self.sig = None;
@@ -776,22 +864,38 @@ impl Gallery {
         self.library_changed();
     }
 
-    /// The entry is about to be modified, removed or re-read: let its thumb and dims be redone.
+    /// The entry is new, or about to be modified or removed: let its thumb and dims be redone.
     pub fn forget_entry(&mut self, thumbs: &mut Thumbs, entry: &Entry) {
-        let key = key_for(&entry.path, entry.mtime, entry.size);
-        thumbs.pipeline.forget(key);
-        thumbs.textures.remove(key);
+        thumbs.pipeline.forget(entry.thumb_key);
+        thumbs.textures.remove(entry.thumb_key);
         self.last_wanted = None;
     }
 
     /// Applies a watcher change, releasing the pipeline state of the entry it replaces or drops.
     pub fn apply_change(&mut self, thumbs: &mut Thumbs, library: &mut Library, change: &FsChange, now: Instant) {
+        let mut listed = false;
         if let FsChange::Upsert(path) | FsChange::Remove(path) = change
             && let Some(old) = library.get(path)
         {
             self.forget_entry(thumbs, old);
+            listed = true;
         }
         let added = library.apply(change, now);
+        if let FsChange::Upsert(path) = change
+            && let Some(entry) = library.get(path)
+        {
+            self.forget_entry(thumbs, entry);
+        }
+        if let FsChange::Remove(path) = change {
+            // It may have been a folder, gone with what it held.
+            let under = library.remove_under(path);
+            for entry in &under {
+                self.forget_entry(thumbs, entry);
+            }
+            if !listed && under.is_empty() {
+                return;
+            }
+        }
         if let (true, FsChange::Upsert(path)) = (added, change)
             && let Some(entry) = library.get(path)
         {
@@ -800,19 +904,57 @@ impl Gallery {
         self.library_changed();
     }
 
+    /// Adds what a first scan has found; none of it counts as new.
+    pub fn add_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
+        if entries.is_empty() {
+            return;
+        }
+        self.forget_unlisted(thumbs, library, &entries);
+        library.extend(entries);
+        self.library_changed();
+    }
+
+    /// Drops the files `gone` picks, at the user's request: laid out at once.
+    pub fn remove_where(&mut self, thumbs: &mut Thumbs, library: &mut Library, gone: impl FnMut(&Entry) -> bool) {
+        let removed = library.remove_where(gone);
+        if removed.is_empty() {
+            return;
+        }
+        for entry in &removed {
+            self.forget_entry(thumbs, entry);
+        }
+        self.sig = None;
+        self.library_changed();
+    }
+
     /// Swaps in a rescan result; entries it no longer contains (or contains changed) are forgotten.
     pub fn replace_entries(&mut self, thumbs: &mut Thumbs, library: &mut Library, entries: Vec<Entry>) {
-        let kept: HashSet<ThumbKey> = entries.iter().map(|e| key_for(&e.path, e.mtime, e.size)).collect();
+        // Most rescans find what is listed already: nothing to lay out again.
+        if library.lists_exactly(&entries) {
+            return;
+        }
+        let kept: HashSet<ThumbKey> = entries.iter().map(|e| e.thumb_key).collect();
         for old in library.iter() {
-            if !kept.contains(&key_for(&old.path, old.mtime, old.size)) {
+            if !kept.contains(&old.thumb_key) {
                 self.forget_entry(thumbs, old);
             }
         }
         for entry in entries.iter().filter(|e| e.arrived_at.is_some() && library.get(&e.path).is_none()) {
             self.arrivals.note(collapse_key(&entry.rel_dir));
         }
+        self.forget_unlisted(thumbs, library, &entries);
         library.replace_all(entries);
         self.library_changed();
+    }
+
+    /// A closed or overlapping tab may have had the results of files new to `library`: without
+    /// this the pipeline counts them as done, and their tiles stay blank.
+    fn forget_unlisted(&mut self, thumbs: &mut Thumbs, library: &Library, entries: &[Entry]) {
+        for new in entries {
+            if library.get(&new.path).is_none_or(|old| old.thumb_key != new.thumb_key) {
+                self.forget_entry(thumbs, new);
+            }
+        }
     }
 
     /// User refresh: failed tiles get another attempt, and model thumbnails are rendered anew
@@ -820,7 +962,7 @@ impl Gallery {
     pub fn retry_failed(&mut self, thumbs: &mut Thumbs, library: &mut Library) {
         library.clear_errors();
         for entry in library.iter().filter(|e| formats::kind(&e.path) == Some(formats::MediaKind::Model)) {
-            thumbs.invalidate(key_for(&entry.path, entry.mtime, entry.size));
+            thumbs.invalidate(entry.thumb_key);
         }
         thumbs.pipeline.forget_all();
         self.last_wanted = None;
@@ -845,6 +987,13 @@ impl Gallery {
         }
     }
 
+    /// What is left to wait before laying out new data; `None` when it may happen now.
+    fn relayout_wait(&self, dims_only: bool) -> Option<Duration> {
+        let spaced = if self.layout_cost > CHEAP_RELAYOUT { self.layout_cost * RELAYOUT_SPACING } else { Duration::ZERO };
+        let every = if dims_only { spaced.max(DIMS_RELAYOUT_EVERY) } else { spaced };
+        every.checked_sub(self.last_layout.elapsed()).filter(|d| !d.is_zero())
+    }
+
     fn rebuild(&mut self, view: &View, sig: &LayoutSig) {
         let cfg = &*view.config;
         let sections_key = (sig.lib, sig.sort, sig.recursive, sig.flat);
@@ -853,7 +1002,9 @@ impl Gallery {
             self.sections_key = Some(sections_key);
         }
         let state = cfg.folder(view.root);
-        let pins = state.map(|s| &s.pins).filter(|p| !p.is_empty());
+        // Folded full paths of the pins: `config::rel_key` per file costs too much here.
+        let folder = PathBuf::from(fold(&view.root.to_string_lossy()));
+        let pins: HashSet<PathBuf> = state.iter().flat_map(|s| &s.pins).map(|pin| folder.join(pin)).collect();
         let collapsed = state.map(|s| &s.collapsed);
         self.items.clear();
         self.order.clear();
@@ -870,9 +1021,7 @@ impl Gallery {
                         Some((w, h)) if h > 0 => (w as f32 / h as f32, u64::from(w) * u64::from(h)),
                         _ => (1.0, 0),
                     };
-                    let pinned = pins.is_some_and(|p| {
-                        config::rel_key(view.root, path).is_some_and(|rel| p.contains(&rel))
-                    });
+                    let pinned = pins.contains(&entry.folded);
                     items.push(LayoutItem {
                         id: self.items.len(),
                         aspect,
@@ -880,7 +1029,7 @@ impl Gallery {
                         pixels,
                         pinned,
                     });
-                    self.items.push(TileItem { key: key_for(path, entry.mtime, entry.size), pinned });
+                    self.items.push(TileItem { key: entry.thumb_key, pinned });
                     self.order.push(path.clone());
                 }
             }
@@ -915,8 +1064,9 @@ impl Gallery {
                 && e.dims.is_none()
                 && !e.error
                 && !e.no_preview
+                && e.unavailable.is_none()
             {
-                jobs.push(ThumbJob { path: path.clone(), key: key_for(path, e.mtime, e.size) });
+                jobs.push(ThumbJob { path: path.clone(), key: e.thumb_key });
             }
         }
         thumbs.set_probe(self.id, jobs);
@@ -930,22 +1080,29 @@ impl Gallery {
         self.reset_scroll = false;
 
         let mut relayout = self.sig != Some(sig);
+        // Only data arriving is held back, never what the user changed.
         if relayout
             && let Some(old) = self.sig
-            && (LayoutSig { dims: sig.dims, ..old }) == sig
-            && self.last_layout.elapsed() < DIMS_RELAYOUT_EVERY
+            && (LayoutSig { lib: sig.lib, dims: sig.dims, ..old }) == sig
+            && let Some(wait) = self.relayout_wait(old.lib == sig.lib)
         {
-            ui.ctx().request_repaint_after(DIMS_RELAYOUT_EVERY);
+            ui.ctx().request_repaint_after(wait);
             relayout = false;
         }
         if relayout {
+            let started = Instant::now();
             self.rebuild(&view, &sig);
+            self.layout_cost = started.elapsed();
             self.sig = Some(sig);
+            // The quick-filter chips were drawn before this frame's layout.
+            if self.quick_counts.as_ref().is_some_and(|(v, ..)| *v != sig.lib) {
+                ui.ctx().request_repaint();
+            }
             if forced_offset.is_none() && self.scroll_y > 0.5 {
                 forced_offset = self.anchored_offset_after_relayout();
             }
         }
-        if self.probe_dirty {
+        if self.probe_dirty && !self.is_stale() {
             self.update_probes(view.thumbs, view.library);
         }
 
@@ -1010,7 +1167,7 @@ impl Gallery {
 
     fn anchored_offset_after_relayout(&self) -> Option<f32> {
         let (path, screen_y) = self.anchor.as_ref()?;
-        let id = self.order.iter().position(|p| p == path)?;
+        let id = self.order.iter().position(|p| p.as_os_str() == path.as_os_str())?;
         let tile = self.layout.tiles.iter().find(|t| t.id == id)?;
         Some(anchored_offset(tile.rect.min.y, *screen_y, self.layout.height, self.viewport_h))
     }
@@ -1043,14 +1200,16 @@ impl Gallery {
             if !rel.intersects(near) {
                 continue;
             }
-            near_tiles += 1;
             let id = tile.id;
             let path = &self.order[id];
-            let key = self.items[id].key;
-            let entry = view.library.get(path);
+            // Gone since a layout that is held back: no ghost to click, and nothing to decode.
+            let Some(entry) = view.library.get(path) else { continue };
+            near_tiles += 1;
+            // The entry's key, not the layout's: a rewritten file has a new one.
+            let key = entry.thumb_key;
             let in_view = rel.intersects(viewport);
             let loaded = view.thumbs.textures.contains(key);
-            if !loaded && !entry.is_some_and(|e| e.error || e.no_preview) {
+            if !loaded && !(entry.error || entry.no_preview || entry.unavailable.is_some()) {
                 let job = ThumbJob { path: path.clone(), key };
                 if in_view {
                     near_jobs.push(job);
@@ -1071,20 +1230,22 @@ impl Gallery {
 
             let response = ui.interact(rect, Id::new(("tile", id)), Sense::click_and_drag());
             let texture = view.thumbs.textures.get(key).map(|t| (t.id(), t.size_vec2()));
-            let placeholder = match entry {
-                Some(e) if e.error => Placeholder::Unreadable,
-                Some(e) if e.no_preview => Placeholder::NoPreview,
-                _ => Placeholder::Loading,
+            let placeholder = if entry.error {
+                Placeholder::Unreadable
+            } else if entry.no_preview {
+                Placeholder::NoPreview
+            } else if let Some(reason) = &entry.unavailable {
+                Placeholder::Unavailable { glyph: unavailable_glyph(path), reason }
+            } else {
+                Placeholder::Loading
             };
-            let arrival = entry
-                .and_then(|e| e.arrived_at)
-                .and_then(|at| arrival_alpha(now.saturating_duration_since(at)));
+            let arrival = entry.arrived_at.and_then(|at| arrival_alpha(now.saturating_duration_since(at)));
             arriving |= arrival.is_some();
             let look = TileLook {
                 texture,
                 fade: ui.ctx().animate_bool_with_time(Id::new(("tile_fade", key)), texture.is_some(), FADE_SECS),
                 placeholder,
-                badge: status::badge_text(path, entry.and_then(|e| e.duration)),
+                badge: status::badge_text(path, entry.duration),
                 hovered: response.hovered(),
                 selected: view.selection.contains(id),
                 focused: view.selection.focus() == Some(id),
@@ -1108,17 +1269,15 @@ impl Gallery {
                 out.right_clicked = Some(id);
             }
             response.context_menu(|ui| {
-                if ui.button("Afficher dans l'Explorateur").clicked() {
+                if ui.button(shortcuts::REVEAL_FILE).clicked() {
                     out.reveal = Some(id);
                     ui.close();
                 }
             });
-            if let Some(entry) = entry {
-                Tooltip::for_enabled(&response)
-                    .at_pointer()
-                    .gap(12.0)
-                    .show(|ui| tooltip_ui(ui, entry, texture, recursive, p));
-            }
+            Tooltip::for_enabled(&response)
+                .at_pointer()
+                .gap(12.0)
+                .show(|ui| tooltip_ui(ui, entry, texture, recursive, p));
         }
 
         // Headers go last so they sit on top of the tiles, in drawing and in hit order.
@@ -1137,11 +1296,26 @@ impl Gallery {
                 continue;
             }
             let rect = rel.translate(origin);
-            let id = Id::new(("section_header", self.id, header.section));
+            // By folder, not position: an open menu stays on its folder while a scan adds sections.
+            // The key tells the opened folder's header from a subfolder of the same name.
+            let id = Id::new(("section_header", self.id, &meta.key, &meta.label));
             let response = ui.interact(rect, id, Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             draw_header(ui, rect, response.hovered(), meta, self.arrivals.count(&meta.key), p);
             if response.clicked() {
                 *toggled = Some(meta.key.clone());
+            }
+            // The opened folder, keyed ".", is never ignored.
+            let opened = view.root.file_name().map(|n| n.to_string_lossy());
+            let offered = if meta.key == "." { Vec::new() } else { ignored::proposals(opened.as_deref(), &meta.label) };
+            if !offered.is_empty() {
+                response.context_menu(|ui| {
+                    for pattern in &offered {
+                        if ui.button(format!("Ignorer « {pattern} »")).clicked() {
+                            out.ignore = Some(pattern.clone());
+                            ui.close();
+                        }
+                    }
+                });
             }
         }
         if headers.is_empty() {
@@ -1174,6 +1348,7 @@ mod tests {
     use std::time::SystemTime;
 
     use super::*;
+    use crate::thumbs::key_for;
 
     #[test]
     fn fit_contains_without_cropping() {
@@ -1399,9 +1574,35 @@ mod tests {
         dir: &Path,
         flat: bool,
     ) {
-        let mut config = Config::default();
+        show_with(ctx, thumbs, gallery, library, dir, flat, &mut Config::default());
+    }
+
+    fn show_with(
+        ctx: &Context,
+        thumbs: &mut Thumbs,
+        gallery: &mut Gallery,
+        library: &Library,
+        dir: &Path,
+        flat: bool,
+        config: &mut Config,
+    ) {
+        run(ctx, thumbs, gallery, library, dir, flat, config, Vec::new());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run(
+        ctx: &Context,
+        thumbs: &mut Thumbs,
+        gallery: &mut Gallery,
+        library: &Library,
+        dir: &Path,
+        flat: bool,
+        config: &mut Config,
+        events: Vec<egui::Event>,
+    ) {
         let selection = Selection::default();
         let raw = eframe::egui::RawInput {
+            events,
             screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0))),
             ..Default::default()
         };
@@ -1409,7 +1610,7 @@ mod tests {
             let view = View {
                 library,
                 thumbs: &mut *thumbs,
-                config: &mut config,
+                config: &mut *config,
                 sort: SortOrder::NameAsc,
                 recursive: true,
                 flat,
@@ -1419,6 +1620,120 @@ mod tests {
             };
             gallery.show(ui, view);
         });
+    }
+
+    #[test]
+    fn a_pin_marks_its_tile_whatever_the_case() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Sub")).unwrap();
+        write_image(&dir.path().join("Sub/Cat.png"));
+        write_image(&dir.path().join("dog.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        let mut config = Config::default();
+        assert!(config.toggle_pin(dir.path(), &dir.path().join("sub/cat.PNG")));
+
+        show_with(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false, &mut config);
+        let pinned: Vec<_> = gallery.order().iter().zip(&gallery.items).filter(|(_, i)| i.pinned).collect();
+        assert_eq!(pinned.len(), 1);
+        assert!(pinned[0].0.ends_with("Sub/Cat.png"));
+    }
+
+    #[test]
+    fn an_identical_rescan_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        write_image(&dir.path().join("a.png"));
+        let (_ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        let version = gallery.lib_version;
+        gallery.replace_entries(&mut thumbs, &mut library, crate::library::scan(dir.path(), false).unwrap());
+        assert_eq!(gallery.lib_version, version);
+        write_image(&dir.path().join("b.png"));
+        gallery.replace_entries(&mut thumbs, &mut library, crate::library::scan(dir.path(), false).unwrap());
+        assert_eq!((gallery.lib_version, library.len()), (version + 1, 2));
+    }
+
+    #[test]
+    fn a_dear_layout_holds_new_files_back_but_not_a_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        write_image(&dir.path().join("a.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+
+        gallery.layout_cost = Duration::from_secs(60);
+        let fresh = dir.path().join("b.png");
+        write_image(&fresh);
+        gallery.apply_change(&mut thumbs, &mut library, &FsChange::Upsert(fresh), Instant::now());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!((gallery.order().len(), gallery.is_stale()), (1, true));
+
+        gallery.set_filter(Filter::named("png"));
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!((gallery.order().len(), gallery.is_stale()), (2, false));
+    }
+
+    #[test]
+    fn a_held_back_layout_asks_nothing_for_a_deleted_file_and_the_new_key_for_a_rewritten_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (dir.path().join("a.png"), dir.path().join("b.png"));
+        write_image(&a);
+        write_image(&b);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(dir.path().to_path_buf(), true);
+        library.replace_all(crate::library::scan(dir.path(), true).unwrap());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+
+        gallery.layout_cost = Duration::from_secs(60);
+        std::fs::remove_file(&a).unwrap();
+        std::fs::write(&b, b"rewritten, longer than before").unwrap();
+        for change in [FsChange::Remove(a), FsChange::Upsert(b.clone())] {
+            gallery.apply_change(&mut thumbs, &mut library, &change, Instant::now());
+        }
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert!(gallery.is_stale() && gallery.order().len() == 2);
+        assert_eq!(gallery.last_wanted, Some(vec![library.get(&b).unwrap().thumb_key]));
+    }
+
+    #[test]
+    fn the_quick_counts_follow_an_emptied_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.png");
+        write_image(&a);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        show_once(&ctx, &mut thumbs, &mut gallery, &library, dir.path(), false);
+        assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 1);
+        gallery.apply_change(&mut thumbs, &mut library, &FsChange::Remove(a), Instant::now());
+        assert_eq!(gallery.quick_counts(&library, SystemTime::UNIX_EPOCH).today, 0);
+    }
+
+    #[test]
+    fn a_subfolder_named_like_the_opened_folder_leaves_both_headers_clickable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("textures");
+        std::fs::create_dir_all(root.join("textures")).unwrap();
+        write_image(&root.join("a.png"));
+        write_image(&root.join("textures/b.png"));
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = Library::new(root.clone(), true);
+        library.replace_all(crate::library::scan(&root, true).unwrap());
+        let mut config = Config::default();
+        let click = |ctx: &Context, thumbs: &mut Thumbs, gallery: &mut Gallery, config: &mut Config, at| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            for events in [vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)], vec![]] {
+                run(ctx, thumbs, gallery, &library, &root, false, config, events);
+            }
+        };
+        click(&ctx, &mut thumbs, &mut gallery, &mut config, pos2(20.0, layout::HEADER_H / 2.0));
+        assert_eq!(config.folder(&root).map(|s| s.collapsed.len()), Some(1), "the first header folds");
     }
 
     #[test]
@@ -1556,6 +1871,39 @@ mod tests {
     }
 
     #[test]
+    fn an_unavailable_result_marks_its_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        let img = dir.path().join("a.png");
+        write_image(&img);
+        let (ctx, mut thumbs, mut gallery) = test_thumbs(dir.path());
+        let mut library = library_of(dir.path());
+        let key = library.get(&img).unwrap().thumb_key;
+        let outcome = ThumbOutcome::Unavailable("x".into());
+        thumbs.backlog.push_back(crate::thumbs::ThumbResult { path: img.clone(), key, outcome });
+        thumbs.poll(&ctx, &mut [(&mut library, &mut gallery)]);
+        assert_eq!(library.get(&img).unwrap().unavailable.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn a_wrapped_note_stays_above_the_badge() {
+        let (ctx, ..) = test_thumbs(tempfile::tempdir().unwrap().path());
+        let reason = "Lecture pas encore disponible sur Mac";
+        let mut shown = Vec::new();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            for side in [64.0, 80.0, 96.0, 112.0, 125.0, 200.0] {
+                let tile = Rect::from_min_size(pos2(0.0, 0.0), vec2(side, side));
+                let above = tile.with_max_y(tile.bottom() - BADGE_STRIP);
+                let note = draw_wrapped_note(ui.painter(), above, icons::PLAY, Color32::WHITE, reason, Color32::WHITE);
+                if let Some(note) = note {
+                    assert!(above.contains_rect(note), "{side}: {note:?}");
+                    shown.push(side);
+                }
+            }
+        });
+        assert!(shown.contains(&200.0) && !shown.contains(&64.0), "{shown:?}");
+    }
+
+    #[test]
     fn retry_failed_gives_broken_files_another_attempt() {
         let dir = tempfile::tempdir().unwrap();
         let bad = dir.path().join("bad.png");
@@ -1565,8 +1913,10 @@ mod tests {
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
 
+        library.get_mut(&bad).unwrap().unavailable = Some("x".into());
         gallery.retry_failed(&mut thumbs, &mut library);
         assert!(!library.get(&bad).unwrap().error);
+        assert!(library.get(&bad).unwrap().unavailable.is_none());
         probe(&mut thumbs, &mut gallery, &library);
         assert!(settles(&ctx, &mut thumbs, &mut gallery, &mut library, &bad, |e| e.error));
     }

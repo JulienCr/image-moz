@@ -5,6 +5,7 @@ use eframe::egui::{
 };
 
 use super::theme::{self, Palette, icons};
+use crate::shortcuts;
 use crate::tab::Tab;
 
 pub const HEIGHT: f32 = 36.0;
@@ -178,7 +179,7 @@ pub fn show(ui: &mut Ui, tabs: &[Tab], active: usize, drag: DragView) -> TabBarE
             let plus_x = if tabs.is_empty() { x } else { x + 2.0 };
             let plus = Rect::from_min_size(pos2(plus_x, row.top() + HEIGHT - 4.0 - NEW_TAB), Vec2::splat(NEW_TAB));
             let response =
-                ui.interact(plus, Id::new("new_tab"), Sense::click()).on_hover_text("Nouvel onglet (Ctrl+T)");
+                ui.interact(plus, Id::new("new_tab"), Sense::click()).on_hover_text(format!("Nouvel onglet ({})", shortcuts::NEW_TAB));
             if response.hovered() {
                 ui.painter().rect_filled(plus, CornerRadius::same(6), p.hover_bg);
             }

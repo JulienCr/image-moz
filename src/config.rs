@@ -1,5 +1,7 @@
+use crate::ignored;
 use crate::layout::{BentoRule, LayoutKind};
 use crate::library::SortOrder;
+use crate::paths::fold;
 use crate::media::Volume;
 use crate::scratchpads::ScratchpadSettings;
 use crate::ui::theme::ThemeChoice;
@@ -77,6 +79,8 @@ pub struct Config {
     /// Folder tabs opened from a scratchpad: folder key to the session name they are titled with.
     pub scratchpad_tabs: BTreeMap<String, String>,
     pub folders: BTreeMap<String, FolderState>,
+    /// Folder name patterns the recursive mode never walks, in every folder; see `ignored`.
+    pub ignored_folders: Vec<String>,
     /// Pre-session fields: read once by `migrate_legacy`, never written back.
     #[serde(skip_serializing)]
     last_folder: Option<PathBuf>,
@@ -100,6 +104,7 @@ impl Default for Config {
             scratchpads: ScratchpadSettings::default(),
             scratchpad_tabs: BTreeMap::new(),
             folders: BTreeMap::new(),
+            ignored_folders: Vec::new(),
             last_folder: None,
             recursive: None,
             sort: None,
@@ -114,7 +119,7 @@ fn absolute_lower(path: &Path) -> PathBuf {
     } else {
         std::env::current_dir().unwrap_or_default().join(path)
     };
-    PathBuf::from(abs.to_string_lossy().to_lowercase())
+    PathBuf::from(fold(&abs.to_string_lossy()))
 }
 
 pub fn folder_key(folder: &Path) -> String {
@@ -198,6 +203,16 @@ impl Config {
         state.recursive = recursive.unwrap_or(state.recursive);
         state.sort = sort.unwrap_or(state.sort);
         self.session.windows.push(WindowSession { tabs: vec![folder], active: 0, bounds: None });
+    }
+
+    /// Adds a typed pattern to the ignore list; false when it is empty or already there.
+    pub fn add_ignored(&mut self, text: &str) -> bool {
+        let Some(pattern) = ignored::normalize(text) else { return false };
+        if self.ignored_folders.iter().any(|p| ignored::same(p, &pattern)) {
+            return false;
+        }
+        self.ignored_folders.push(pattern);
+        true
     }
 
     pub fn playback_volume(&self) -> Volume {
@@ -359,7 +374,10 @@ mod tests {
             FolderSettings { recursive: true, sort: SortOrder::NameAsc, flat: false }
         );
         assert_eq!(cfg.layout, LayoutKind::Justified);
-        assert!(cfg.is_pinned(Path::new(r"D:\Pics"), Path::new(r"D:\Pics\a.png")));
+        // The stored folder keys are Windows paths: they only resolve there.
+        if cfg!(windows) {
+            assert!(cfg.is_pinned(Path::new(r"D:\Pics"), Path::new(r"D:\Pics\a.png")));
+        }
 
         cfg.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
@@ -400,6 +418,17 @@ mod tests {
         assert!(!cfg.folder_settings(Path::new(r"D:\Other")).recursive);
     }
 
+    /// A path written the Windows way, with the separators of this OS.
+    fn native(path: &str) -> PathBuf {
+        PathBuf::from(path.replace('\\', std::path::MAIN_SEPARATOR_STR))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folder_key_ignores_how_accents_are_composed() {
+        assert_eq!(folder_key(Path::new("/a/dossier e\u{301}")), folder_key(Path::new("/a/dossier \u{e9}")));
+    }
+
     #[test]
     fn folder_key_is_case_insensitive() {
         assert_eq!(folder_key(Path::new(r"D:\Dev\X")), folder_key(Path::new(r"d:\dev\x\")));
@@ -408,19 +437,34 @@ mod tests {
             folder_key(Path::new(r"\\wsl.localhost\ubuntu\tmp\pics"))
         );
         let mut cfg = Config::default();
-        assert!(cfg.toggle_pin(Path::new(r"D:\Dev\X"), Path::new(r"D:\Dev\X\Render.PNG")));
-        assert!(cfg.is_pinned(Path::new(r"d:\dev\x\"), Path::new(r"d:\dev\x\render.png")));
-        assert!(!cfg.toggle_pin(Path::new(r"d:\dev\x\"), Path::new(r"d:\dev\x\render.png")));
-        assert!(!cfg.is_pinned(Path::new(r"D:\Dev\X"), Path::new(r"D:\Dev\X\Render.PNG")));
+        assert!(cfg.toggle_pin(&native(r"D:\Dev\X"), &native(r"D:\Dev\X\Render.PNG")));
+        assert!(cfg.is_pinned(&native(r"d:\dev\x\"), &native(r"d:\dev\x\render.png")));
+        assert!(!cfg.toggle_pin(&native(r"d:\dev\x\"), &native(r"d:\dev\x\render.png")));
+        assert!(!cfg.is_pinned(&native(r"D:\Dev\X"), &native(r"D:\Dev\X\Render.PNG")));
     }
 
     #[test]
     fn rel_key_is_relative_slash_separated() {
         assert_eq!(
-            rel_key(Path::new(r"D:\Dev\X"), Path::new(r"d:\dev\x\Sub\Render.PNG")).as_deref(),
+            rel_key(&native(r"D:\Dev\X"), &native(r"d:\dev\x\Sub\Render.PNG")).as_deref(),
             Some("sub/render.png")
         );
-        assert_eq!(rel_key(Path::new(r"D:\Dev\X"), Path::new(r"D:\Other\a.png")), None);
+        assert_eq!(rel_key(&native(r"D:\Dev\X"), &native(r"D:\Other\a.png")), None);
+    }
+
+    #[test]
+    fn ignored_folders_survive_a_save_and_refuse_blanks_and_twins() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, r#"{"target_size":200}"#).unwrap();
+        let mut cfg = Config::load(&path);
+        assert!(cfg.ignored_folders.is_empty(), "an older config still loads");
+        assert!(cfg.add_ignored(" profiles/chrome-*/ "));
+        assert!(!cfg.add_ignored("Profiles/Chrome-*"));
+        assert!(!cfg.add_ignored("  "));
+        assert!(cfg.add_ignored("cache"));
+        cfg.save(&path).unwrap();
+        assert_eq!(Config::load(&path).ignored_folders, ["profiles/chrome-*", "cache"]);
     }
 
     #[test]
@@ -437,11 +481,11 @@ mod tests {
     fn the_config_dir_can_be_redirected() {
         let path = Config::path_with_override(Some(r"D:\sandbox".into()));
         assert_eq!(path, Path::new(r"D:\sandbox").join("config.json"));
-        assert!(Config::path_with_override(Some("".into())).ends_with(Path::new(r"image-moz\config.json")));
+        assert!(Config::path_with_override(Some("".into())).ends_with(native(r"image-moz\config.json")));
     }
 
     #[test]
     fn default_path_ends_with_app_dir() {
-        assert!(Config::default_path().ends_with(Path::new(r"image-moz\config.json")));
+        assert!(Config::default_path().ends_with(native(r"image-moz\config.json")));
     }
 }

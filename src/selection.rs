@@ -60,6 +60,11 @@ impl Selection {
         self.selected.contains(&idx)
     }
 
+    /// Every position `remap` will ask about.
+    pub fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected().chain(self.anchor).chain(self.focus)
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
