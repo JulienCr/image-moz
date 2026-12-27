@@ -9,7 +9,7 @@ use image::RgbaImage;
 use image::imageops::FilterType;
 
 use crate::formats::{self, MediaKind};
-use crate::media::{Phase, Player, Status, Volume};
+use crate::media::{Failure, Phase, Player, Status, Volume};
 use crate::model::{self, Scene, view::ModelView};
 
 const MIN_SCALE: f32 = 0.02;
@@ -129,17 +129,17 @@ enum Loaded {
     Model(Arc<Scene>),
 }
 
-fn load_payload(path: &Path) -> Result<Payload, String> {
+fn load_payload(path: &Path) -> Result<Payload, Failure> {
     match formats::kind(path) {
         Some(MediaKind::Model) => match model::load(path) {
             Ok(scene) => Ok(Payload::Model(Arc::new(scene))),
-            Err(e) => model::embedded_preview(path).map(Payload::Image).ok_or_else(|| e.to_string()),
+            Err(e) => model::embedded_preview(path).map(Payload::Image).ok_or_else(|| e.to_string().into()),
         },
-        _ => formats::decode(path).map(|d| Payload::Image(d.image)).map_err(|e| e.to_string()),
+        _ => formats::decode(path).map(|d| Payload::Image(d.image)).map_err(Failure::from),
     }
 }
 
-type Message = (u64, PathBuf, Result<Loaded, String>);
+type Message = (u64, PathBuf, Result<Loaded, Failure>);
 
 /// Full-frame preview of one image of the gallery order.
 pub struct PreviewState {
@@ -153,7 +153,7 @@ pub struct PreviewState {
     pub transform: Option<ViewTransform>,
     /// Refit to the viewport every frame until the user zooms or pans.
     pub fitted: bool,
-    pub error: Option<String>,
+    pub error: Option<Failure>,
     /// The file vanished under a detached viewer.
     pub deleted: bool,
     /// `Context` time of the last pointer movement; drives the help pill.
@@ -296,7 +296,7 @@ impl PreviewState {
                 }
                 Ok(Loaded::Model(scene)) => match ModelView::new(scene, &self.path) {
                     Some(view) => self.model = Some(view),
-                    None => self.error = Some(model::ModelError::Empty.to_string()),
+                    None => self.error = Some(model::ModelError::Empty.to_string().into()),
                 },
                 Err(e) => {
                     self.error = Some(e);
@@ -322,14 +322,14 @@ impl PreviewState {
         };
         let (status, frame) = (player.status(), player.take_frame());
         match &status.phase {
-            Phase::Failed(message) => {
-                self.error = Some(message.clone());
+            Phase::Failed(failure) => {
+                self.error = Some(failure.clone());
                 self.player = None;
                 self.status = None;
                 return;
             }
             Phase::Ready => self.on_ready(ctx, status.size),
-            Phase::Loading => {}
+            Phase::Loading | Phase::Converting(_) => {}
         }
         if let Some(frame) = frame {
             self.show_frame(ctx, frame);
@@ -383,6 +383,18 @@ impl PreviewState {
 
     pub fn status(&self) -> Option<&Status> {
         self.status.as_ref()
+    }
+
+    pub fn is_converting(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| matches!(s.phase, Phase::Converting(_)))
+    }
+
+    /// What is written while there is nothing to show yet.
+    pub fn loading_text(&self) -> String {
+        match self.status.as_ref().map(|s| &s.phase) {
+            Some(Phase::Converting(percent)) => format!("Conversion… {percent} %"),
+            _ => "Chargement…".into(),
+        }
     }
 
     /// How many times the file was (re)loaded.
@@ -495,7 +507,7 @@ struct Worker {
 
 impl Worker {
     fn spawn(
-        decode: impl Fn(&Path) -> Result<Payload, String> + Send + 'static,
+        decode: impl Fn(&Path) -> Result<Payload, Failure> + Send + 'static,
         tx: Sender<Message>,
         notify: Box<dyn Fn() + Send>,
     ) -> Self {
@@ -526,7 +538,7 @@ impl Worker {
                     continue;
                 }
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&request.path)))
-                    .unwrap_or_else(|_| Err("decoder crashed".to_string()));
+                    .unwrap_or_else(|_| Err("decoder crashed".to_string().into()));
                 if is_stale() {
                     continue;
                 }
@@ -682,6 +694,25 @@ mod tests {
         preview.toggle_play();
         assert_eq!(preview.is_playing(), Some(true));
         assert_eq!(PreviewState::open(&ctx, 0, PathBuf::from("a.png"), None).is_playing(), None);
+    }
+
+    #[test]
+    fn a_conversion_says_how_far_it_is() {
+        let ctx = Context::default();
+        let mut preview = PreviewState::open(&ctx, 0, PathBuf::from("a.mkv"), None);
+        assert_eq!(preview.loading_text(), "Chargement…");
+        let status = |phase| Status {
+            phase,
+            playing: true,
+            ended: false,
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
+            size: None,
+        };
+        preview.status = Some(status(Phase::Loading));
+        assert!(preview.loading_text() == "Chargement…" && !preview.is_converting());
+        preview.status = Some(status(Phase::Converting(42)));
+        assert!(preview.loading_text() == "Conversion… 42 %" && preview.is_converting());
     }
 
     #[test]

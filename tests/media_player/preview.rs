@@ -125,7 +125,7 @@ fn an_unreadable_media_reports_a_french_error_and_drops_its_player() {
     assert!(!preview.has_player());
     // Windows adds an error code to its message.
     #[cfg(target_os = "macos")]
-    assert_eq!(preview.error.as_deref(), Some("Fichier multimédia illisible ou incomplet"));
+    assert_eq!(preview.error.as_ref().map(|f| f.message()), Some("Fichier multimédia illisible ou incomplet"));
 }
 
 /// A preview drawn frame by frame in an off-screen context, with an unseen pointer driven by events.

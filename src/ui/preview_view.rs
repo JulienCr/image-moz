@@ -10,7 +10,7 @@ use super::preview_chrome as chrome;
 use super::theme;
 use super::{media_bar, waveform};
 use crate::formats::{self, MediaKind};
-use crate::media::{self, Volume};
+use crate::media::{Failure, Volume};
 use crate::model::gpu::ModelRenderer;
 use crate::preview::{MediaMode, PreviewState, ViewTransform, fit_area};
 use crate::shortcuts;
@@ -83,8 +83,8 @@ fn paint_content(
         painter.text(rect.center(), Align2::CENTER_CENTER, "Fichier supprimé", FontId::proportional(16.0), Color32::GRAY);
         return;
     }
-    if let Some(message) = &state.error {
-        let text = error_text(&state.path, message);
+    if let Some(failure) = &state.error {
+        let text = error_text(&state.path, failure);
         painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::GRAY);
         return;
     }
@@ -98,7 +98,8 @@ fn paint_content(
         return;
     }
     let Some(size) = state.display_size.or_else(|| texture.as_ref().map(TextureHandle::size_vec2)) else {
-        painter.text(rect.center(), Align2::CENTER_CENTER, "Chargement…", FontId::proportional(16.0), Color32::GRAY);
+        let text = state.loading_text();
+        painter.text(rect.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::GRAY);
         return;
     };
 
@@ -127,17 +128,19 @@ fn paint_content(
     if let Some(texture) = &texture {
         painter.image(texture.id(), transform.image_rect(size), FULL_UV, Color32::WHITE);
     }
-    if state.image.is_none() {
+    // A reloaded media keeps its last picture while it is converted again.
+    if state.image.is_none() || state.is_converting() {
         let bottom = if state.has_player() { media_bar::above_bar(rect) } else { rect };
         let pos = bottom.center_bottom() - Vec2::new(0.0, 24.0);
-        painter.text(pos, Align2::CENTER_CENTER, "Chargement…", FontId::proportional(14.0), Color32::GRAY);
+        painter.text(pos, Align2::CENTER_CENTER, state.loading_text(), FontId::proportional(14.0), Color32::GRAY);
     }
 }
 
-fn error_text(path: &Path, message: &str) -> String {
-    if message == media::NOT_YET {
-        return message.to_owned();
-    }
+fn error_text(path: &Path, failure: &Failure) -> String {
+    let message = match failure {
+        Failure::Unavailable(reason) => return reason.clone(),
+        Failure::Unreadable(message) => message,
+    };
     let what = match formats::kind(path) {
         Some(MediaKind::Model) => "Modèle",
         Some(MediaKind::Video) => "Vidéo",
@@ -206,16 +209,18 @@ mod tests {
 
     #[test]
     fn error_text_names_what_could_not_be_read() {
-        assert_eq!(error_text(Path::new("a.glb"), "bad"), "Modèle illisible : bad");
-        assert_eq!(error_text(Path::new("a.png"), "bad"), "Image illisible : bad");
-        assert_eq!(error_text(Path::new("a.mp4"), "bad"), "Vidéo illisible : bad");
-        assert_eq!(error_text(Path::new("a.wav"), "bad"), "Son illisible : bad");
+        let bad = Failure::Unreadable("bad".into());
+        assert_eq!(error_text(Path::new("a.glb"), &bad), "Modèle illisible : bad");
+        assert_eq!(error_text(Path::new("a.png"), &bad), "Image illisible : bad");
+        assert_eq!(error_text(Path::new("a.mp4"), &bad), "Vidéo illisible : bad");
+        assert_eq!(error_text(Path::new("a.wav"), &bad), "Son illisible : bad");
     }
 
     #[test]
-    fn media_not_available_yet_is_not_called_unreadable() {
-        for path in ["a.mp4", "a.wav"] {
-            assert_eq!(error_text(Path::new(path), media::NOT_YET), "Lecture pas encore disponible sur Mac");
+    fn what_is_missing_is_not_called_unreadable() {
+        let missing = Failure::Unavailable("Installez FFmpeg".into());
+        for path in ["a.mkv", "a.ogg"] {
+            assert_eq!(error_text(Path::new(path), &missing), "Installez FFmpeg");
         }
     }
 

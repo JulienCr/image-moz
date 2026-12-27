@@ -26,9 +26,9 @@ pub fn show(ui: &mut Ui, state: &mut PreviewState, thumb: Option<&TextureHandle>
     let Some(wave) = wave_rect(area) else { return };
     let painter = ui.painter();
     painter.rect_filled(wave.expand(8.0), CornerRadius::same(10), Color32::from_white_alpha(8));
+    let font = FontId::proportional(14.0);
     let Some(texture) = state.image.as_ref().or(thumb) else {
-        let font = FontId::proportional(14.0);
-        painter.text(wave.center(), Align2::CENTER_CENTER, "Chargement…", font, Color32::GRAY);
+        painter.text(wave.center(), Align2::CENTER_CENTER, state.loading_text(), font, Color32::GRAY);
         return;
     };
     let (position, duration) = state.status().map_or((Duration::ZERO, Duration::ZERO), |s| (s.position, s.duration));
@@ -43,6 +43,9 @@ pub fn show(ui: &mut Ui, state: &mut PreviewState, thumb: Option<&TextureHandle>
         if part.width() > 0.0 {
             ui.painter().image(texture.id(), part, uv, tint);
         }
+    }
+    if state.is_converting() {
+        ui.painter().text(wave.center(), Align2::CENTER_CENTER, state.loading_text(), font, STRONG);
     }
     let line = Rect::from_min_max(pos2(split - 1.0, wave.min.y - 6.0), pos2(split + 1.0, wave.max.y + 6.0));
     ui.painter().rect_filled(line, CornerRadius::same(1), STRONG);

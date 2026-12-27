@@ -11,6 +11,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use eframe::egui::ColorImage;
 
 use super::backend;
+use crate::formats::DecodeError;
 
 const VIDEO_POLL: Duration = Duration::from_millis(4);
 pub(super) const AUDIO_POLL: Duration = Duration::from_millis(40);
@@ -26,12 +27,46 @@ pub struct Volume {
     pub muted: bool,
 }
 
+/// Why nothing is shown or played. The message is user-facing, in French.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Failure {
+    /// The file could not be read.
+    Unreadable(String),
+    /// Not the file's fault: what would read it is missing, and the message says what.
+    Unavailable(String),
+}
+
+impl Failure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Unreadable(message) | Self::Unavailable(message) => message,
+        }
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Unreadable(message)
+    }
+}
+
+impl From<DecodeError> for Failure {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::Unavailable(message) => Self::Unavailable(message),
+            other => Self::Unreadable(other.to_string()),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Phase {
     Loading,
+    /// Being made into a file the player reads: percent done, 99 at most.
+    #[allow(dead_code, reason = "only macOS converts")]
+    Converting(u8),
     Ready,
-    /// User-facing, in French.
-    Failed(String),
+    Failed(Failure),
 }
 
 #[derive(Clone, Debug)]
@@ -198,8 +233,12 @@ impl Drop for Player {
 }
 
 pub(super) fn fail(shared: &Shared, wake: &Arc<dyn Fn() + Send + Sync>, message: String) {
+    fail_with(shared, wake, Failure::Unreadable(message));
+}
+
+pub(super) fn fail_with(shared: &Shared, wake: &Arc<dyn Fn() + Send + Sync>, failure: Failure) {
     let mut state = shared.state();
-    state.status.phase = Phase::Failed(message);
+    state.status.phase = Phase::Failed(failure);
     state.status.playing = false;
     drop(state);
     wake();

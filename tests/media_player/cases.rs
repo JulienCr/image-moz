@@ -58,7 +58,7 @@ pub(crate) fn until(what: &str, mut done: impl FnMut() -> bool) {
 pub(crate) fn ready(player: &Player) {
     until("the player to be ready", || {
         match player.status().phase {
-            Phase::Failed(message) => panic!("failed: {message}"),
+            Phase::Failed(failure) => panic!("failed: {failure:?}"),
             phase => phase == Phase::Ready,
         }
     });
@@ -213,12 +213,12 @@ fn broken_files_fail_with_a_french_message() {
         let (player, _) = open(&path, true);
         let mut message = None;
         until("a failure", || match player.status().phase {
-            Phase::Failed(m) => {
-                message = Some(m);
+            Phase::Failed(failure) => {
+                message = Some(failure.message().to_owned());
                 true
             }
             Phase::Ready => panic!("{} should not load", path.display()),
-            Phase::Loading => false,
+            Phase::Loading | Phase::Converting(_) => false,
         });
         let message = message.unwrap();
         assert!(!message.is_empty() && !player.status().playing, "{message}");
@@ -232,8 +232,8 @@ fn broken_files_fail_with_a_french_message() {
 fn unsupported_codec_fails_or_plays() {
     let (player, _) = open(&fixture("prores.mov"), false);
     until("an outcome", || player.status().phase != Phase::Loading);
-    if let Phase::Failed(message) = player.status().phase {
-        assert!(message.contains("ProRes"), "{message}");
+    if let Phase::Failed(failure) = player.status().phase {
+        assert!(failure.message().contains("ProRes"), "{failure:?}");
     }
 }
 

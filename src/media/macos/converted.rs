@@ -24,7 +24,6 @@ pub struct Converted {
     dir: PathBuf,
 }
 
-#[allow(dead_code, reason = "played by the next task")]
 impl Converted {
     /// `IMAGE_MOZ_MEDIA_CACHE_DIR` replaces the default location.
     pub fn default_dir() -> PathBuf {

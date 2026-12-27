@@ -468,7 +468,6 @@ fn read_tail(mut pipe: impl Read + Send + 'static) -> std::io::Result<Receiver<V
     Ok(rx)
 }
 
-#[allow(dead_code, reason = "played by the next task")]
 pub enum Progress {
     /// Percent done, 99 at most; 0 while the duration is unknown.
     Running(u8),
@@ -514,7 +513,6 @@ struct Advance {
     at: Instant,
 }
 
-#[allow(dead_code, reason = "played by the next task")]
 impl Conversion {
     /// Probes `source`, which may take seconds, then starts FFmpeg.
     pub fn start(tools: &Tools, source: &Path, cache: &Converted) -> Result<Self, DecodeError> {
@@ -643,7 +641,7 @@ impl Conversion {
     }
 }
 
-fn conversion_failed() -> DecodeError {
+pub(super) fn conversion_failed() -> DecodeError {
     DecodeError::Media(CONVERSION_FAILED.into())
 }
 

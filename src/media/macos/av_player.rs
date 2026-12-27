@@ -16,7 +16,7 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, Bool, NSObjectProtocol, ProtocolObject};
 use objc2::{AllocAnyThread, ClassType, msg_send};
 use objc2_av_foundation::{
-    AVMediaTypeVideo, AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem,
+    AVAssetTrack, AVMediaTypeVideo, AVPlayer, AVPlayerActionAtItemEnd, AVPlayerItem,
     AVPlayerItemDidPlayToEndTimeNotification, AVPlayerItemFailedToPlayToEndTimeNotification,
     AVPlayerItemStatus, AVPlayerItemVideoOutput, AVPlayerStatus, AVURLAsset,
 };
@@ -142,6 +142,11 @@ impl AvPlayer {
         }
     }
 
+    /// Whether the file has a picture track, shown or not. Only for a ready item.
+    pub fn has_video_track(&self) -> bool {
+        video_track(&self.asset).is_some()
+    }
+
     pub fn play(&self) {
         unsafe { self.player.play() };
     }
@@ -250,11 +255,14 @@ fn observe(
 
 /// The synchronous call: deprecated, but the item is ready, so its tracks are loaded.
 #[allow(deprecated)]
-fn turn_of(asset: &AVURLAsset) -> Turn {
+fn video_track(asset: &AVURLAsset) -> Option<Retained<AVAssetTrack>> {
     // SAFETY: AVFoundation's media type constants are never null on macOS.
-    let Some(video) = (unsafe { AVMediaTypeVideo }) else { return Turn::default() };
-    let track = unsafe { asset.tracksWithMediaType(video) }.firstObject();
-    track.map_or_else(Turn::default, |track| Turn::of(unsafe { track.preferredTransform() }))
+    let video = unsafe { AVMediaTypeVideo }?;
+    unsafe { asset.tracksWithMediaType(video) }.firstObject()
+}
+
+fn turn_of(asset: &AVURLAsset) -> Turn {
+    video_track(asset).map_or_else(Turn::default, |track| Turn::of(unsafe { track.preferredTransform() }))
 }
 
 /// A 32BGRA output scaling to `size`, in the stored orientation: the turn is not applied.

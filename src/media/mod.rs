@@ -13,15 +13,12 @@ mod windows;
 #[cfg(windows)]
 use self::windows as backend;
 
-pub use player::{Phase, Player, Status, Volume};
+pub use player::{Failure, Phase, Player, Status, Volume};
 
 /// To call as the app quits: ends the processes that read or convert media, for good.
 pub fn stop_all() {
     backend::stop_all();
 }
-
-/// Why nothing plays on macOS; the preview shows it without calling the file unreadable.
-pub const NOT_YET: &str = "Lecture pas encore disponible sur Mac";
 
 #[cfg(test)]
 pub(crate) fn fixture(name: &str) -> std::path::PathBuf {
