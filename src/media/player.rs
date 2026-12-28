@@ -4,6 +4,7 @@
 //! and queues commands, so it never blocks. What both backends do the same is here too.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -62,6 +63,9 @@ impl From<DecodeError> for Failure {
 #[derive(Clone, PartialEq, Debug)]
 pub enum Phase {
     Loading,
+    /// Still being written: its conversion waits for the end.
+    #[allow(dead_code, reason = "only macOS converts")]
+    AwaitingSource,
     /// Being made into a file the player reads: percent done, 99 at most.
     #[allow(dead_code, reason = "only macOS converts")]
     Converting(u8),
@@ -91,6 +95,8 @@ pub(super) struct State {
 pub(super) struct Shared {
     state: Mutex<State>,
     pub(super) frame: Mutex<Option<ColorImage>>,
+    /// The player was dropped; said at once, while [`Msg::Close`] waits for its turn.
+    pub(super) closed: AtomicBool,
 }
 
 impl Shared {
@@ -148,6 +154,7 @@ impl Player {
                 seek_seq: 0,
             }),
             frame: Mutex::new(None),
+            closed: AtomicBool::new(false),
         });
         let (tx, rx) = crossbeam_channel::unbounded();
         let job = Job {
@@ -228,6 +235,7 @@ impl Player {
 
 impl Drop for Player {
     fn drop(&mut self) {
+        self.shared.closed.store(true, Ordering::Release);
         let _ = self.tx.send(Msg::Close);
     }
 }

@@ -6,6 +6,7 @@ use eframe::egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, Sense, Textu
 
 use super::media_bar::scrub_fraction;
 use super::preview_chrome::STRONG;
+use super::preview_view::notice;
 use crate::preview::PreviewState;
 
 const MAX_WIDTH: f32 = 960.0;
@@ -26,8 +27,8 @@ pub fn show(ui: &mut Ui, state: &mut PreviewState, thumb: Option<&TextureHandle>
     let Some(wave) = wave_rect(area) else { return };
     let painter = ui.painter();
     painter.rect_filled(wave.expand(8.0), CornerRadius::same(10), Color32::from_white_alpha(8));
-    let font = FontId::proportional(14.0);
     let Some(texture) = state.image.as_ref().or(thumb) else {
+        let font = FontId::proportional(14.0);
         painter.text(wave.center(), Align2::CENTER_CENTER, state.loading_text(), font, Color32::GRAY);
         return;
     };
@@ -44,11 +45,12 @@ pub fn show(ui: &mut Ui, state: &mut PreviewState, thumb: Option<&TextureHandle>
             ui.painter().image(texture.id(), part, uv, tint);
         }
     }
-    if state.is_converting() {
-        ui.painter().text(wave.center(), Align2::CENTER_CENTER, state.loading_text(), font, STRONG);
-    }
     let line = Rect::from_min_max(pos2(split - 1.0, wave.min.y - 6.0), pos2(split + 1.0, wave.max.y + 6.0));
     ui.painter().rect_filled(line, CornerRadius::same(1), STRONG);
+    // After the playhead, which would cross it.
+    if state.is_preparing() {
+        notice(ui.painter(), wave.center(), state.loading_text());
+    }
 
     let response = ui.interact(wave, Id::new(("media", "waveform")), Sense::click_and_drag());
     if let Some(fraction) = scrub_fraction(state, &response, wave).filter(|_| !duration.is_zero()) {

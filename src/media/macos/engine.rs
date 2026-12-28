@@ -1,10 +1,11 @@
 //! The player thread on macOS: it owns the [`AvPlayer`] and follows the rules of the Windows engine.
 //! What macOS does not read is converted by FFmpeg first, here too: the interface never waits.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use objc2::rc::autoreleasepool;
 
@@ -12,6 +13,7 @@ use super::av_player::{AvPlayer, Opening};
 use super::converted::Converted;
 use super::ffmpeg::{self, Conversion, Progress};
 use super::reader::unreadable;
+use super::settle::{self, Wait, stamp};
 use super::{needs_ffmpeg, refusal};
 use crate::media::player::{
     self, AUDIO_POLL, Engine, Failure, Job, LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE, Phase, Shared, Volume,
@@ -20,9 +22,6 @@ use crate::media::player::{
 
 /// How long a picture is polled fast after it was asked for or a seek completed. It may never come.
 const LATE_FRAME: Duration = Duration::from_millis(250);
-/// How long a file must have been left alone before it is converted: a program still writing it
-/// would otherwise have one conversion started and dropped at each of its writes.
-const QUIET: Duration = Duration::from_secs(3);
 const CONVERSION_POLL: Duration = Duration::from_millis(100);
 
 /// Nothing is queued: the player's blocks set flags that the thread reads.
@@ -30,13 +29,6 @@ pub(in crate::media) enum Event {}
 
 pub(in crate::media) fn run(job: Job) {
     player::run(job, Worker::start);
-}
-
-/// The size and date of a file, which change while it is written.
-type Stamp = Option<(u64, Option<SystemTime>)>;
-
-fn stamp(path: &Path) -> Stamp {
-    fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
 }
 
 /// `None` when the folder cannot be made: what macOS reads still plays.
@@ -49,7 +41,7 @@ enum Stage {
     /// `AVPlayer` on the file or on its conversion, loading or ready.
     Open(AvPlayer),
     /// To be converted once the file is left alone.
-    Waiting { seen: Stamp, since: Instant },
+    Waiting(Wait),
     Converting(Conversion),
     /// Failed or dropped: the file, the audio output and FFmpeg are released.
     Closed,
@@ -130,47 +122,55 @@ impl Worker {
         if ffmpeg::find().is_none() {
             return self.fail_playback(refusal(&self.source).into());
         }
-        self.stage = Stage::Waiting { seen: stamp(&self.source), since: Instant::now() };
+        let wait = settle::memory().wait(&self.source, stamp(&self.source), Instant::now());
+        self.stage = Stage::Waiting(wait);
+        self.await_quiet();
     }
 
     fn await_quiet(&mut self) {
-        let Stage::Waiting { seen, since } = &mut self.stage else { return };
-        let now = stamp(&self.source);
-        if now != *seen {
-            (*seen, *since) = (now, Instant::now());
-        }
-        // A date ahead of the clock, as a share may give, waits like a recent one.
-        let old = now.and_then(|(_, at)| at?.elapsed().ok()).is_some_and(|age| age >= QUIET);
-        if old || since.elapsed() >= QUIET {
+        let Stage::Waiting(wait) = &mut self.stage else { return };
+        let now = Instant::now();
+        if settle::memory().is_over(&self.source, wait, stamp(&self.source), now) {
             self.convert();
+        } else if wait.is_worth_telling(now) {
+            self.report(Phase::AwaitingSource);
         }
     }
 
     /// Blocks while FFmpeg's `ffprobe` reads the file.
     fn convert(&mut self) {
+        self.report(Phase::Loading);
         let Some(tools) = ffmpeg::find() else {
             return self.fail_playback(refusal(&self.source).into());
         };
         let Some(cache) = cache() else {
             return self.fail_playback(ffmpeg::conversion_failed().into());
         };
+        // Probed once ahead: a player dropped while a slow disk answers starts no FFmpeg.
+        if let Err(e) = ffmpeg::probe(&tools, &self.source) {
+            return self.fail_playback(e.into());
+        }
+        if self.shared.closed.load(Ordering::Acquire) {
+            self.stage = Stage::Closed;
+            return;
+        }
         match Conversion::start(&tools, &self.source, &cache) {
             Ok(conversion) => {
                 self.converted = true;
                 self.stage = Stage::Converting(conversion);
-                self.report(0);
+                self.report(Phase::Converting(0));
             }
             Err(e) => self.fail_playback(e.into()),
         }
     }
 
-    fn report(&mut self, percent: u8) {
+    fn report(&mut self, phase: Phase) {
         {
             let mut state = self.shared.state();
-            if state.status.phase == Phase::Converting(percent) {
+            if state.status.phase == phase {
                 return;
             }
-            state.status.phase = Phase::Converting(percent);
+            state.status.phase = phase;
         }
         (self.wake)();
     }
@@ -293,7 +293,7 @@ impl Engine for Worker {
     }
 
     fn poll_interval(&self) -> Duration {
-        if matches!(self.stage, Stage::Waiting { .. } | Stage::Converting(_)) {
+        if matches!(self.stage, Stage::Waiting(_) | Stage::Converting(_)) {
             return CONVERSION_POLL;
         }
         let expecting = self.expected_at.is_some_and(|at| at.elapsed() < LATE_FRAME);
@@ -352,9 +352,9 @@ impl Engine for Worker {
     fn tick(&mut self) {
         match &mut self.stage {
             Stage::Open(_) => self.follow(),
-            Stage::Waiting { .. } => self.await_quiet(),
+            Stage::Waiting(_) => self.await_quiet(),
             Stage::Converting(conversion) => match conversion.poll() {
-                Progress::Running(percent) => self.report(percent),
+                Progress::Running(percent) => self.report(Phase::Converting(percent)),
                 Progress::Done(made) => self.open(&made),
                 Progress::Failed(e) => self.fail_playback(e.into()),
             },

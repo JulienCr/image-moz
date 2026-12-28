@@ -5,6 +5,7 @@ mod converted;
 mod engine;
 mod ffmpeg;
 pub(super) mod reader;
+mod settle;
 
 use std::fs::File;
 use std::path::Path;

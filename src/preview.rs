@@ -329,7 +329,7 @@ impl PreviewState {
                 return;
             }
             Phase::Ready => self.on_ready(ctx, status.size),
-            Phase::Loading | Phase::Converting(_) => {}
+            Phase::Loading | Phase::AwaitingSource | Phase::Converting(_) => {}
         }
         if let Some(frame) = frame {
             self.show_frame(ctx, frame);
@@ -385,13 +385,16 @@ impl PreviewState {
         self.status.as_ref()
     }
 
-    pub fn is_converting(&self) -> bool {
-        self.status.as_ref().is_some_and(|s| matches!(s.phase, Phase::Converting(_)))
+    /// The media is being made playable, which can take long.
+    pub fn is_preparing(&self) -> bool {
+        let phase = self.status.as_ref().map(|s| &s.phase);
+        matches!(phase, Some(Phase::AwaitingSource | Phase::Converting(_)))
     }
 
     /// What is written while there is nothing to show yet.
     pub fn loading_text(&self) -> String {
         match self.status.as_ref().map(|s| &s.phase) {
+            Some(Phase::AwaitingSource) => "En attente de la fin de l'écriture…".into(),
             Some(Phase::Converting(percent)) => format!("Conversion… {percent} %"),
             _ => "Chargement…".into(),
         }
@@ -710,9 +713,11 @@ mod tests {
             size: None,
         };
         preview.status = Some(status(Phase::Loading));
-        assert!(preview.loading_text() == "Chargement…" && !preview.is_converting());
+        assert!(preview.loading_text() == "Chargement…" && !preview.is_preparing());
+        preview.status = Some(status(Phase::AwaitingSource));
+        assert!(preview.loading_text() == "En attente de la fin de l'écriture…" && preview.is_preparing());
         preview.status = Some(status(Phase::Converting(42)));
-        assert!(preview.loading_text() == "Conversion… 42 %" && preview.is_converting());
+        assert!(preview.loading_text() == "Conversion… 42 %" && preview.is_preparing());
     }
 
     #[test]

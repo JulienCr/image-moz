@@ -218,7 +218,7 @@ fn broken_files_fail_with_a_french_message() {
                 true
             }
             Phase::Ready => panic!("{} should not load", path.display()),
-            Phase::Loading | Phase::Converting(_) => false,
+            Phase::Loading | Phase::AwaitingSource | Phase::Converting(_) => false,
         });
         let message = message.unwrap();
         assert!(!message.is_empty() && !player.status().playing, "{message}");

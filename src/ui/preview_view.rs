@@ -1,8 +1,8 @@
 use std::path::Path;
 
 use eframe::egui::{
-    Align2, Color32, CursorIcon, Event, FontId, MouseWheelUnit, Rect, Response, Sense, TextureHandle, Ui,
-    Vec2, pos2,
+    Align2, Color32, CornerRadius, CursorIcon, Event, FontId, MouseWheelUnit, Painter, Pos2, Rect, Response,
+    Sense, TextureHandle, Ui, Vec2, pos2,
 };
 use eframe::egui_wgpu::RenderState;
 
@@ -129,11 +129,23 @@ fn paint_content(
         painter.image(texture.id(), transform.image_rect(size), FULL_UV, Color32::WHITE);
     }
     // A reloaded media keeps its last picture while it is converted again.
-    if state.image.is_none() || state.is_converting() {
+    if state.image.is_none() || state.is_preparing() {
         let bottom = if state.has_player() { media_bar::above_bar(rect) } else { rect };
         let pos = bottom.center_bottom() - Vec2::new(0.0, 24.0);
-        painter.text(pos, Align2::CENTER_CENTER, state.loading_text(), FontId::proportional(14.0), Color32::GRAY);
+        if state.is_preparing() {
+            notice(&painter, pos, state.loading_text());
+        } else {
+            painter.text(pos, Align2::CENTER_CENTER, state.loading_text(), FontId::proportional(14.0), Color32::GRAY);
+        }
     }
+}
+
+/// A line of text on a backdrop of its own, readable over any picture or waveform.
+pub(super) fn notice(painter: &Painter, center: Pos2, text: String) {
+    let galley = painter.layout_no_wrap(text, FontId::proportional(14.0), chrome::STRONG);
+    let rect = Align2::CENTER_CENTER.anchor_size(center, galley.size());
+    painter.rect_filled(rect.expand2(Vec2::new(12.0, 6.0)), CornerRadius::same(12), chrome::BANNER_BG);
+    painter.galley(rect.min, galley, chrome::STRONG);
 }
 
 fn error_text(path: &Path, failure: &Failure) -> String {
