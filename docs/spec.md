@@ -420,7 +420,8 @@ Décisions du 2026-12-19.
 | Vidéo | MP4, MOV, WebM, MKV | H.264, H.265, AV1 |
 | Audio | WAV, MP3, OGG | ceux de Windows (PCM, MP3, Vorbis, Opus) |
 
-- Décodage par **Windows Media Foundation**, sans FFmpeg embarqué. Les autres
+- Sous Windows, décodage par **Windows Media Foundation**, sans FFmpeg embarqué
+  (sur Mac, voir §18). Les autres
   codecs que Windows sait lire dans ces conteneurs (VP9, par exemple) passent
   aussi.
 - H.265 et AV1 demandent une extension du Microsoft Store. S'il en manque une,
@@ -474,16 +475,60 @@ Ce qui change pour qui utilise l'app :
 | Fenêtres et copie | équivalents AppKit ; `Cmd+C`, `Cmd+Option+C`, glisser en copie seule | « Fenêtres et souris », « Presse-papier et glisser vers l'extérieur » |
 | Raccourcis et libellés | `Cmd` pour `Ctrl`, avec des exceptions | « Raccourcis et libellés » |
 | HEIC, HEIF, AVIF | décodés par macOS, rien à installer | « Formats, polices et cache » |
+| Vidéo et audio | décodés par macOS, FFmpeg en repli s'il est installé | « Repli sur FFmpeg » |
 | Modèles 3D | glisser fait tourner, `Maj` + glisser déplace | « Modèles 3D au trackpad » |
 | Scratchpads | ceux de ce Mac, sans choix de source | « Scratchpads » |
 | Surveillance | chemins ramenés à celui ouvert dans l'onglet | « Surveillance des dossiers » |
 | Distribution | app construite sur son Mac, sans notarisation ni téléchargement public | « Construction et installation » |
 
+### Vidéo et audio sur Mac
+
+macOS décode les vidéos et les sons, sans FFmpeg embarqué. La grille et l'aperçu
+suivent le §17.
+
+**Repli sur FFmpeg.** Il faut celui de l'utilisateur (`brew install ffmpeg`),
+cherché dans `/opt/homebrew/bin`, `/usr/local/bin`, puis le `PATH`. Il est
+facultatif et sert dans trois cas :
+
+- MKV et WebM, que macOS ne lit pas ;
+- un autre fichier que macOS refuse (un OGG sous macOS 14, par exemple) ;
+- une vidéo dont macOS ne décode pas l'image (VP9 dans un MP4).
+
+Après son installation, `Cmd+R` suffit, sans redémarrer l'app.
+
+**Vignettes et conversion.** Pour la grille, FFmpeg extrait une image ou le son,
+sans convertir. La conversion démarre à l'ouverture de l'aperçu, qui affiche
+« Conversion… 42 % » par-dessus la vignette. Les pistes H.264, H.265, AAC et MP3
+sont copiées sans réencodage ; les autres deviennent H.264 et AAC. Seules la
+première piste vidéo et la première piste audio sont gardées. Fermer l'aperçu ou
+passer à un autre fichier arrête la conversion.
+
+**Fichier en cours d'écriture.** Un fichier à convertir qui vient de changer n'est
+converti qu'après 3 secondes sans modification. L'aperçu affiche alors
+« En attente de la fin de l'écriture… ». Si le fichier change encore après une
+conversion, le délai double à chaque fois, jusqu'à 60 secondes.
+
+**Cache.** Les fichiers convertis vont dans `~/Library/Caches/image-moz/media`,
+jamais à côté de l'original. Un fichier inchangé n'est pas reconverti tant que sa
+conversion reste dans le cache. Au-delà de 2 Go, les moins récemment lus sont
+supprimés ; celui qui vient d'être converti reste, quelle que soit sa taille.
+`Ctrl+C` (`Cmd+C`) et le glisser donnent toujours l'original.
+
+**Messages.**
+
+| Message | Quand |
+|---|---|
+| « Format non lu par macOS. Installez FFmpeg : `brew install ffmpeg` » | MKV, WebM ou OGG refusé, sans FFmpeg |
+| « Vidéo illisible : Fichier multimédia illisible ou incomplet » (« Son illisible » pour un son) | autre fichier refusé par macOS sans FFmpeg, ou illisible aussi pour FFmpeg |
+| « Vidéo illisible : Conversion impossible par FFmpeg » (« Son illisible » pour un son) | la conversion échoue ou n'avance plus pendant 2 minutes |
+| « Vidéo illisible : Le chargement du fichier prend trop de temps » (« Son illisible » pour un son) | macOS ou `ffprobe` ne répond pas en 20 secondes |
+
 Limites connues :
 
-- Les vidéos et les sons ne sont pas encore lus : la vignette et l'aperçu disent
-  « Lecture pas encore disponible sur Mac ». Copier, glisser et « Ouvrir »
-  fonctionnent. La lecture est prévue à l'étape 2 de la conception.
+- Si l'app plante, une conversion peut continuer à tourner.
+- Certaines vidéos HDR en WebM peuvent paraître ternes une fois converties.
+- Sans FFmpeg, un VP9 dans un MP4 est seulement signalé illisible dans la grille.
+  Son aperçu ne montre aucune image et rien ne propose d'installer FFmpeg.
 - L'app n'a jamais été essayée sur deux écrans d'échelles différentes.
 
 ## Annexe — briques envisagées (à valider à l'implémentation)

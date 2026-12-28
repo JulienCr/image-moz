@@ -141,4 +141,5 @@ Quitter l'app, puis supprimer :
 - `/Applications/Image Moz.app` ;
 - `~/.local/bin/moz` ;
 - `~/Library/Application Support/image-moz` (configuration et cache de
-  miniatures), pour ne rien garder.
+  miniatures), pour ne rien garder ;
+- `~/Library/Caches/image-moz` (vidéos et sons convertis, limité à 2 Go).
