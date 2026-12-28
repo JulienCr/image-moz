@@ -3,10 +3,13 @@
 //! A purge may delete one that is playing: `AVPlayer` keeps it open, and macOS keeps an open file
 //! readable, seeks included.
 
+use std::cell::Cell;
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard};
+use std::thread;
 use std::time::{Duration, SystemTime};
 
 use crate::lru;
@@ -18,6 +21,8 @@ const STALE: Duration = Duration::from_secs(3600);
 /// A file made or read this recently may not be open yet: a player opens it or gives up within
 /// `LOAD_TIMEOUT`, and this is three times that.
 const SPARED: Duration = Duration::from_secs(60);
+/// The file made last, while a purge waits for spared ones to age: one waits at most in the process.
+static WAITING: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[derive(Clone)]
 pub struct Converted {
@@ -57,16 +62,56 @@ impl Converted {
     }
 
     /// Brings the converted files down to [`CEILING`], least recently read first. `made`, the one
-    /// just converted, stays whatever its size.
-    pub(super) fn purge(&self, made: &Path) -> io::Result<u64> {
-        self.purge_to(CEILING, made)
+    /// just converted, stays whatever its size. Sleeps while others are too recent to go.
+    pub(super) fn purge(&self, made: &Path) -> io::Result<()> {
+        self.purge_until_under(&WAITING, CEILING, SPARED, made)
     }
 
-    fn purge_to(&self, ceiling: u64, made: &Path) -> io::Result<u64> {
+    /// Purges again each time the spared files have aged, until none keeps the total above
+    /// `ceiling`. Returns at once when another call is already waiting, which then keeps `made`.
+    fn purge_until_under(
+        &self,
+        waiting: &Mutex<Option<PathBuf>>,
+        ceiling: u64,
+        spare: Duration,
+        made: &Path,
+    ) -> io::Result<()> {
+        let again = self.purge_to(ceiling, spare, made)?;
+        {
+            let mut slot = lock(waiting);
+            if (slot.is_none() && !again) || slot.replace(made.to_path_buf()).is_some() {
+                return Ok(());
+            }
+        }
+        loop {
+            thread::sleep(spare);
+            // Held while purging, so that a file made meanwhile is either kept or waited for.
+            let mut slot = lock(waiting);
+            let Some(last) = slot.clone() else { return Ok(()) };
+            match self.purge_to(ceiling, spare, &last) {
+                Ok(true) => {}
+                done => {
+                    *slot = None;
+                    return done.map(drop);
+                }
+            }
+        }
+    }
+
+    /// One purge, sparing `made` and what was made or read less than `spare` ago; true when some
+    /// of the latter keep the total above `ceiling`.
+    fn purge_to(&self, ceiling: u64, spare: Duration, made: &Path) -> io::Result<bool> {
+        let recent = Cell::new(false);
         let spared = |path: &Path, read: SystemTime| {
-            path == made || !read.elapsed().is_ok_and(|age| age >= SPARED)
+            if path == made {
+                return true;
+            }
+            let young = !read.elapsed().is_ok_and(|age| age >= spare);
+            recent.set(recent.get() || young);
+            young
         };
-        lru::purge_sparing(&self.dir, ceiling, is_converted, spared)
+        lru::purge_sparing(&self.dir, ceiling, is_converted, spared)?;
+        Ok(recent.get())
     }
 
     /// Where the conversion of `source` as it is now belongs.
@@ -75,6 +120,10 @@ impl Converted {
         let key = key_for(source, meta.modified()?, meta.len());
         Ok(self.dir.join(format!("{:016x}.mp4", key.0)))
     }
+}
+
+fn lock(waiting: &Mutex<Option<PathBuf>>) -> MutexGuard<'_, Option<PathBuf>> {
+    waiting.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Marks a converted file as just made or read; an error when it is not there.
@@ -170,9 +219,40 @@ mod tests {
         // Just announced by another conversion, or just handed out: not opened yet.
         let fresh = file("00000000000000cc.mp4", Duration::ZERO);
         let foreign = ["holiday.mp4", "00000000000000DD.mp4", "0000000000000aa.mp4"].map(|n| file(n, old));
-        assert_eq!(cache.purge_to(0, &made).unwrap(), 100);
+        assert!(cache.purge_to(0, SPARED, &made).unwrap(), "the fresh one is still to go");
         assert!(!gone.exists() && made.exists() && fresh.exists());
         assert!(foreign.iter().all(|p| p.exists()));
+        // Alone above the ceiling, what was just made is nothing to come back for.
+        fs::remove_file(&fresh).unwrap();
+        assert!(!cache.purge_to(0, SPARED, &made).unwrap() && made.exists());
+    }
+
+    #[test]
+    fn a_purge_comes_back_for_the_files_it_spared() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Converted::open(dir.path().to_path_buf()).unwrap();
+        let [first, second, other] = ["aa", "bb", "cc"].map(|end| {
+            let path = dir.path().join(format!("00000000000000{end}.mp4"));
+            fs::write(&path, [0; 100]).unwrap();
+            path
+        });
+        let spare = Duration::from_secs(1);
+        let waiting: &'static Mutex<Option<PathBuf>> = Box::leak(Box::default());
+        let waiter = thread::spawn({
+            let (cache, first) = (cache.clone(), first.clone());
+            move || cache.purge_until_under(waiting, 50, spare, &first)
+        });
+        while lock(waiting).is_none() {
+            assert!(!waiter.is_finished(), "nothing was spared");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(first.exists() && second.exists() && other.exists(), "all too recent");
+        // A second conversion ends meanwhile: no second wait, and it is now the file to keep.
+        cache.purge_until_under(waiting, 50, spare, &second).unwrap();
+        assert_eq!(lock(waiting).as_ref(), Some(&second));
+        waiter.join().unwrap().unwrap();
+        assert!(!first.exists() && !other.exists() && second.exists());
+        assert!(lock(waiting).is_none());
     }
 
     #[test]
