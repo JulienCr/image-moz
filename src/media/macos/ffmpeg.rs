@@ -30,6 +30,11 @@ const LONG: Limits = Limits { stall: LOAD_TIMEOUT, total: Duration::from_secs(12
 /// A conversion has no total limit. This long without moving, it is stuck: far above a disk spinning
 /// up, a share pausing, or the silent last pass of `+faststart` over gigabytes.
 const CONVERSION_STALL: Duration = Duration::from_secs(120);
+/// For the hardware encoder's first picture, which takes a second or two. Past it, the software
+/// encoder takes over: pictures out prove that the hardware one works.
+const FIRST_FRAME: Duration = Duration::from_secs(10);
+/// How long a killed child is waited for: one stuck in the kernel outlives `SIGKILL`.
+const REAP: Duration = Duration::from_secs(2);
 const CONVERSION_FAILED: &str = "Conversion impossible par FFmpeg";
 /// What macOS reads, copied as is.
 const KEPT_VIDEO: [&str; 2] = ["h264", "hevc"];
@@ -287,7 +292,11 @@ fn collect(command: &mut Command, ceiling: u64) -> Result<(Vec<u8>, bool), Decod
 
 /// The children that are running, so that quitting the app leaves none. A child is only waited for
 /// and killed here, under the lock: none is signalled once its pid is free for another process.
-struct Registry(Mutex<Children>);
+struct Registry {
+    children: Mutex<Children>,
+    /// How a child is ended: `SIGKILL`, except in the test of one that survives it.
+    signal: fn(&mut Child),
+}
 
 struct Children {
     /// The app is quitting: nothing starts any more.
@@ -300,15 +309,21 @@ struct Tracked {
     child: Child,
     /// The file it writes, deleted with it.
     partial: Option<PathBuf>,
+    /// Survived its kill: nobody waits for it any more, the next spawn looks again.
+    left: bool,
+}
+
+fn kill(child: &mut Child) {
+    let _ = child.kill();
 }
 
 impl Registry {
     const fn new() -> Self {
-        Self(Mutex::new(Children { stopped: false, last: 0, running: BTreeMap::new() }))
+        Self { children: Mutex::new(Children { stopped: false, last: 0, running: BTreeMap::new() }), signal: kill }
     }
 
     fn lock(&self) -> MutexGuard<'_, Children> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.children.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn spawn(
@@ -321,11 +336,12 @@ impl Registry {
         if children.stopped {
             return Err(io::Error::other("the app is quitting"));
         }
+        children.running.retain(|_, t| !t.left || matches!(t.child.try_wait(), Ok(None)));
         let mut child = command.spawn()?;
         let pipes = (child.stdout.take(), child.stderr.take());
         children.last += 1;
         let id = children.last;
-        children.running.insert(id, Tracked { child, partial });
+        children.running.insert(id, Tracked { child, partial, left: false });
         drop(children);
         let running = Running { registry: self, id };
         match pipes {
@@ -338,10 +354,10 @@ impl Registry {
         let mut children = self.lock();
         children.stopped = true;
         for tracked in children.running.values_mut() {
-            let _ = tracked.child.kill();
+            (self.signal)(&mut tracked.child);
         }
         // A child stuck in the kernel must not keep the app from quitting.
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + REAP;
         for tracked in children.running.values_mut() {
             while matches!(tracked.child.try_wait(), Ok(None)) && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(1));
@@ -376,16 +392,24 @@ impl Running {
 impl Drop for Running {
     fn drop(&mut self) {
         if let Some(tracked) = self.registry.lock().running.get_mut(&self.id) {
-            let _ = tracked.child.kill();
+            (self.registry.signal)(&mut tracked.child);
         }
         // The lock is released between two looks, for the other children.
-        while matches!(self.try_wait(), Ok(None)) {
+        let deadline = Instant::now() + REAP;
+        while matches!(self.try_wait(), Ok(None)) && Instant::now() < deadline {
             thread::sleep(Duration::from_millis(1));
         }
-        let partial = self.registry.lock().running.remove(&self.id).and_then(|t| t.partial);
-        if let Some(partial) = partial {
+        let mut children = self.registry.lock();
+        let Some(tracked) = children.running.get_mut(&self.id) else { return };
+        if let Some(partial) = tracked.partial.take() {
             // Already renamed after a success.
             let _ = std::fs::remove_file(partial);
+        }
+        if matches!(tracked.child.try_wait(), Ok(None)) {
+            log::warn!("process {} does not die", tracked.child.id());
+            tracked.left = true;
+        } else {
+            children.running.remove(&self.id);
         }
     }
 }
@@ -487,8 +511,10 @@ pub struct Conversion {
     duration: Option<Duration>,
     /// While FFmpeg runs.
     encoder: Option<Encoder>,
-    /// The arguments of a second attempt, with software encoding.
-    fallback: Option<Vec<OsString>>,
+    /// The second attempt, with software encoding: its arguments and its own partial file, as the
+    /// first FFmpeg may outlive its kill.
+    fallback: Option<(Vec<OsString>, PathBuf)>,
+    first_frame: Duration,
     stall: Duration,
     percent: u8,
     done: bool,
@@ -499,6 +525,7 @@ struct Encoder {
     advance: Arc<Mutex<Advance>>,
     reader: JoinHandle<()>,
     errors: Receiver<Vec<u8>>,
+    started: Instant,
 }
 
 impl Encoder {
@@ -530,16 +557,20 @@ impl Conversion {
         // Named before the probe: a source that changes from here on is not renamed to this.
         let target = cache.target(source)?;
         let probe = probe(tools, source)?;
-        let n = PARTIALS.fetch_add(1, Ordering::Relaxed);
-        let partial = target.with_extension(format!("{}-{n}.part", std::process::id()));
+        let partial = partial_of(&target);
         let software = probe.video.as_ref().is_some_and(|v| !KEPT_VIDEO.contains(&v.codec.as_str()));
+        let fallback = software.then(|| {
+            let partial = partial_of(&target);
+            (encoding_args(&probe, source, &partial, true), partial)
+        });
         let mut this = Self {
             registry,
             ffmpeg: tools.ffmpeg.clone(),
             source: source.to_path_buf(),
             cache: cache.clone(),
             target,
-            fallback: software.then(|| encoding_args(&probe, source, &partial, true)),
+            fallback,
+            first_frame: FIRST_FRAME,
             duration: probe.duration,
             encoder: None,
             stall: CONVERSION_STALL,
@@ -562,28 +593,30 @@ impl Conversion {
         let (running, stdout, stderr) = self.registry.spawn(&mut command, Some(self.partial.clone()))?;
         let advance = Arc::new(Mutex::new(Advance { marks: [0; 3], at: Instant::now() }));
         let (reader, errors) = (read_progress(stdout, advance.clone())?, read_tail(stderr)?);
-        self.encoder = Some(Encoder { running, advance, reader, errors });
+        self.encoder = Some(Encoder { running, advance, reader, errors, started: Instant::now() });
         Ok(())
     }
 
-    /// Where the conversion is. Never waits for FFmpeg; a stuck one is only noticed from here.
+    /// Where the conversion is. A stuck FFmpeg is only noticed from here; ending one that does not
+    /// die takes [`REAP`], and nothing else waits for it.
     pub fn poll(&mut self) -> Progress {
         if self.done {
             return Progress::Done(self.target.clone());
         }
         let Some(encoder) = &self.encoder else { return Progress::Failed(conversion_failed()) };
-        let (out_time, since) = {
-            let advance = encoder.advance();
-            (Duration::from_micros(advance.marks[2]), advance.at.elapsed())
-        };
+        let out_time = Duration::from_micros(encoder.advance().marks[2]);
         if let Some(duration) = self.duration {
             let percent = (out_time.as_secs_f64() / duration.as_secs_f64() * 100.0).min(99.0) as u8;
             self.percent = self.percent.max(percent);
         }
         let status = match encoder.running.try_wait() {
             Ok(Some(status)) => status,
-            Ok(None) if since <= self.stall => return Progress::Running(self.percent),
-            Ok(None) => return self.fail(&format!("no progress for {since:?}")),
+            Ok(None) => {
+                return match self.stuck(encoder) {
+                    None => Progress::Running(self.percent),
+                    Some(why) => self.retry(&why),
+                };
+            }
             Err(e) => return self.fail(&e.to_string()),
         };
         // Both pipes are read to their end first; they close with the process.
@@ -601,18 +634,35 @@ impl Conversion {
         let frames = encoder.advance().marks[0];
         let why = format!("{status}: {}", String::from_utf8_lossy(&tail).trim());
         // Not one picture out: the hardware encoder is missing, or the size is above what it takes.
-        if frames == 0
-            && !interrupted(status)
-            && let Some(args) = self.fallback.take()
-        {
-            log::warn!("encoding {} in software after {why}", self.source.display());
-            self.encoder = None;
-            return match self.encode(&args) {
-                Ok(()) => Progress::Running(self.percent),
-                Err(e) => self.fail(&e.to_string()),
-            };
+        if frames == 0 && !interrupted(status) { self.retry(&why) } else { self.fail(&why) }
+    }
+
+    /// Why the running attempt counts as hung, if it does.
+    fn stuck(&self, encoder: &Encoder) -> Option<String> {
+        let (frames, since) = {
+            let advance = encoder.advance();
+            (advance.marks[0], advance.at.elapsed())
+        };
+        // Sound may move meanwhile: the first picture is counted from the start.
+        if self.fallback.is_some() && frames == 0 {
+            let waited = encoder.started.elapsed();
+            return (waited > self.first_frame).then(|| format!("no picture for {waited:?}"));
         }
-        self.fail(&why)
+        (since > self.stall).then(|| format!("no progress for {since:?}"))
+    }
+
+    /// Starts the software attempt, if it is left; fails otherwise.
+    fn retry(&mut self, why: &str) -> Progress {
+        let Some((args, partial)) = self.fallback.take() else { return self.fail(why) };
+        log::warn!("encoding {} in software after {why}", self.source.display());
+        self.encoder = None;
+        self.partial = partial;
+        // Everything is encoded again.
+        self.percent = 0;
+        match self.encode(&args) {
+            Ok(()) => Progress::Running(self.percent),
+            Err(e) => self.fail(&e.to_string()),
+        }
     }
 
     /// Gives the partial file its name, unless the source is no longer what was converted.
@@ -641,6 +691,12 @@ impl Conversion {
         self.fallback = None;
         Progress::Failed(conversion_failed())
     }
+}
+
+/// A new `{key}.{pid}-{n}.part` beside `target`.
+fn partial_of(target: &Path) -> PathBuf {
+    let n = PARTIALS.fetch_add(1, Ordering::Relaxed);
+    target.with_extension(format!("{}-{n}.part", std::process::id()))
 }
 
 fn conversion_failed() -> DecodeError {
@@ -678,7 +734,7 @@ fn conversion_args(probe: &Probe, source: &Path, partial: &Path) -> Vec<OsString
 }
 
 /// [`conversion_args`], or with `software` the second attempt: the software encoder of VideoToolbox
-/// takes a bit rate and no `-q:v`.
+/// takes a bit rate and no `-q:v`. Required, not only allowed: a hardware one that hangs stays out.
 fn encoding_args(probe: &Probe, source: &Path, partial: &Path, software: bool) -> Vec<OsString> {
     let before = ["-nostdin", "-progress", "pipe:1", "-y"].map(OsStr::new);
     let mut args = input_args(&before, source);
@@ -695,9 +751,10 @@ fn encoding_args(probe: &Probe, source: &Path, partial: &Path, software: bool) -
         Some(video) => {
             add(&["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2", "-pix_fmt", "yuv420p", "-c:v", "h264_videotoolbox"]);
             if software {
-                // Four bits a pixel a second: 8 Mbit/s for 1080p.
-                let rate = (u64::from(video.size.0) * u64::from(video.size.1) * 4).clamp(2_000_000, 80_000_000);
-                add(&["-allow_sw", "1", "-b:v", &rate.to_string()]);
+                // Four bits a pixel a second, 8 Mbit/s for 1080p, and no more than 12 Mbit/s: plenty
+                // for a preview, where two hours of 4K at the same density would weigh 30 GB.
+                let rate = (u64::from(video.size.0) * u64::from(video.size.1) * 4).clamp(2_000_000, 12_000_000);
+                add(&["-require_sw", "1", "-b:v", &rate.to_string()]);
             } else {
                 add(&["-q:v", "65"]);
             }
@@ -716,6 +773,8 @@ fn encoding_args(probe: &Probe, source: &Path, partial: &Path, software: bool) -
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::io::Write;
+
     use super::*;
     use crate::media::fixture;
     use crate::media::macos::reader::{own_frame, own_waveform};
@@ -927,7 +986,71 @@ pub(crate) mod tests {
         assert!(!is_alive(&pid));
     }
 
-    const WAIT: Duration = Duration::from_secs(25);
+    /// Above the first-picture and stall limits of the hardware attempt, then an encoding.
+    const WAIT: Duration = Duration::from_secs(60);
+    const TEST_LIMIT: Duration = Duration::from_secs(150);
+
+    /// Where a test is, to say so if it never ends.
+    #[derive(Clone, Default)]
+    struct Step(Arc<Mutex<String>>);
+
+    impl Step {
+        fn at(&self, what: impl Into<String>) {
+            *self.0.lock().unwrap() = what.into();
+        }
+    }
+
+    /// Runs `test` on its own thread. Past [`TEST_LIMIT`] it fails, saying where it was, and leaves
+    /// the thread behind: a call into the system that never returns cannot be interrupted.
+    fn watched(test: impl FnOnce(&Step) + Send + 'static) {
+        let step = Step::default();
+        let (done, over) = mpsc::channel::<()>();
+        let at = step.clone();
+        let name = thread::current().name().unwrap_or("test").to_owned();
+        let thread = thread::Builder::new().name(name).spawn(move || {
+            let _done = done;
+            test(&at);
+        });
+        let thread = thread.unwrap();
+        if over.recv_timeout(TEST_LIMIT) == Err(RecvTimeoutError::Timeout) {
+            let at = step.0.lock().unwrap().clone();
+            stuck(&format!("still running after {TEST_LIMIT:?}, at: {at}"));
+        }
+        if let Err(panic) = thread.join() {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    /// Fails with `what`, then this process's children and the stacks of its threads. `what` goes
+    /// to stderr first, past libtest's capture, in case the rest never comes.
+    fn stuck(what: &str) -> ! {
+        let _ = writeln!(io::stderr(), "{what}");
+        let me = std::process::id().to_string();
+        let processes = output(Command::new("/bin/ps").args(["-A", "-o", "pid=,ppid=,stat=,time=,command="]));
+        let children: Vec<&str> = processes.lines().filter(|l| l.split_whitespace().nth(1) == Some(&me)).collect();
+        let stacks = output(Command::new("/usr/bin/sample").args([&me, "1", "-mayDie"]));
+        let stacks: Vec<&str> = stacks.lines().take_while(|l| !l.starts_with("Binary Images")).take(400).collect();
+        panic!("{what}\nchildren:\n{}\nstacks:\n{}", children.join("\n"), stacks.join("\n"));
+    }
+
+    /// What `command` says within 20 s; one that does not end is killed and left.
+    fn output(command: &mut Command) -> String {
+        let mut run = || -> io::Result<String> {
+            // A file, not a pipe: nothing to wait for if the command never ends.
+            let said = tempfile::NamedTempFile::new()?;
+            let mut child = command.stdout(said.reopen()?).stderr(Stdio::null()).spawn()?;
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while child.try_wait()?.is_none() {
+                if Instant::now() > deadline {
+                    child.kill()?;
+                    return Ok("(did not end)".into());
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            std::fs::read_to_string(said.path())
+        };
+        run().unwrap_or_else(|e| e.to_string())
+    }
 
     fn cache(dir: &Path) -> Converted {
         Converted::open(dir.join("cache")).unwrap()
@@ -942,7 +1065,12 @@ pub(crate) mod tests {
         let start = Instant::now();
         loop {
             match conversion.poll() {
-                Progress::Running(percent) => assert!(percent <= 99 && start.elapsed() < WAIT, "{percent} %"),
+                Progress::Running(percent) => {
+                    assert!(percent <= 99, "{percent} %");
+                    if start.elapsed() >= WAIT {
+                        stuck(&format!("still converting at {percent} % after {WAIT:?}"));
+                    }
+                }
                 end => return end,
             }
             thread::sleep(Duration::from_millis(5));
@@ -995,18 +1123,32 @@ pub(crate) mod tests {
         assert!(other.contains("|-vf|pad=ceil(iw/2)*2:ceil(ih/2)*2|-pix_fmt|yuv420p|"), "{other}");
         assert!(other.contains("|-c:v|h264_videotoolbox|-q:v|65|-c:a|aac|-b:a|192k|"), "{other}");
         assert!(!args(Some("vp9"), None).contains("-c:a"));
+        let rate = |size| {
+            let video = Some(Video { codec: "vp9".into(), size });
+            let probe = Probe { duration: None, video, audio: None };
+            let args = encoding_args(&probe, Path::new("/a"), Path::new("/b"), true);
+            args[args.iter().position(|a| a == "-b:v").unwrap() + 1].clone()
+        };
+        assert_eq!([rate((320, 180)), rate((1920, 1080)), rate((3840, 2160))], ["2000000", "8294400", "12000000"]);
         assert!(!args(None, Some("vorbis")).contains("-c:v"));
     }
 
     #[test]
     fn converting_makes_a_file_macos_reads() {
+        watched(converting);
+    }
+
+    fn converting(step: &Step) {
         let dir = tempfile::tempdir().unwrap();
         let cache = cache(dir.path());
         for name in ["h264_aac.mkv", "audio_only.mkv", "av1_opus.webm", "vp9_opus.webm"] {
+            step.at(format!("converting {name}"));
             let made = convert(&fixture(name), &cache);
             assert_eq!(cache.get(&fixture(name)), Some(made.clone()));
             // Without the fallback to FFmpeg of the public readers.
+            step.at(format!("reading the sound of {name} converted"));
             assert!(own_waveform(&made).is_ok(), "{name}: sound");
+            step.at(format!("reading the picture of {name} converted"));
             if name != "audio_only.mkv" {
                 assert_eq!(own_frame(&made).ok().expect(name).0.dimensions(), (160, 90), "{name}");
             }
@@ -1016,160 +1158,300 @@ pub(crate) mod tests {
 
     #[test]
     fn odd_ten_bit_and_silent_sources_convert() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("odd.webm");
-        // `testsrc2` alone would round the size down to even.
-        let picture = "testsrc2=s=162x92:d=0.5,format=yuv444p,crop=161:91";
-        make(&["-f", "lavfi", "-i", picture, "-pix_fmt", "yuv420p10le", "-c:v", "libvpx-vp9"], &source);
-        let tools = find().unwrap();
-        assert_eq!(probe(&tools, &source).unwrap().video.unwrap().size, (161, 91));
-        let made = convert(&source, &cache(dir.path()));
-        assert_eq!(own_frame(&made).ok().expect("macOS reads it").0.dimensions(), (162, 92));
+        watched(|step| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("odd.webm");
+            // `testsrc2` alone would round the size down to even.
+            let picture = "testsrc2=s=162x92:d=0.5,format=yuv444p,crop=161:91";
+            step.at("making the source");
+            make(&["-f", "lavfi", "-i", picture, "-pix_fmt", "yuv420p10le", "-c:v", "libvpx-vp9"], &source);
+            step.at("probing");
+            let tools = find().unwrap();
+            assert_eq!(probe(&tools, &source).unwrap().video.unwrap().size, (161, 91));
+            step.at("converting");
+            let made = convert(&source, &cache(dir.path()));
+            step.at("reading the picture");
+            assert_eq!(own_frame(&made).ok().expect("macOS reads it").0.dimensions(), (162, 92));
+        });
     }
 
     #[test]
     fn only_a_failure_without_any_picture_is_tried_again_in_software() {
-        let dir = tempfile::tempdir().unwrap();
-        // As a Mac without a hardware encoder: only the software arguments give a file.
-        let body = "echo run >> \"$0.runs\"\ncase \"$*\" in\n*'-allow_sw 1'*) printf whole > \"$out\";;\n\
-                    *) if [ -f \"$0.draws\" ]; then echo frame=5; fi; exit 187;;\nesac";
-        let tools = fake(dir.path(), body);
-        let runs = || std::fs::read_to_string(dir.path().join("ffmpeg.runs")).unwrap().lines().count();
-        let source = fixture("vp9_opus.webm");
-        let mut first = Conversion::start(&tools, &source, &cache(dir.path())).unwrap();
-        assert!(matches!(finish(&mut first), Progress::Done(_)));
-        assert_eq!(runs(), 2);
-        // A failure after pictures came out is not the encoder's absence.
-        std::fs::write(dir.path().join("ffmpeg.draws"), b"").unwrap();
-        let other = Converted::open(dir.path().join("other")).unwrap();
-        let mut second = Conversion::start(&tools, &source, &other).unwrap();
-        assert!(matches!(finish(&mut second), Progress::Failed(_)));
-        assert!(runs() == 3 && files(&other).is_empty());
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            // As a Mac without a hardware encoder: only the software arguments give a file.
+            let body = "echo run >> \"$0.runs\"\ncase \"$*\" in\n*'-require_sw 1'*) printf whole > \"$out\";;\n\
+                        *) if [ -f \"$0.draws\" ]; then echo frame=5; fi; exit 187;;\nesac";
+            let tools = fake(dir.path(), body);
+            let runs = || std::fs::read_to_string(dir.path().join("ffmpeg.runs")).unwrap().lines().count();
+            let source = fixture("vp9_opus.webm");
+            let mut first = Conversion::start(&tools, &source, &cache(dir.path())).unwrap();
+            assert!(matches!(finish(&mut first), Progress::Done(_)));
+            assert_eq!(runs(), 2);
+            // A failure after pictures came out is not the encoder's absence.
+            std::fs::write(dir.path().join("ffmpeg.draws"), b"").unwrap();
+            let other = Converted::open(dir.path().join("other")).unwrap();
+            let mut second = Conversion::start(&tools, &source, &other).unwrap();
+            assert!(matches!(finish(&mut second), Progress::Failed(_)));
+            assert!(runs() == 3 && files(&other).is_empty());
+        });
     }
 
     /// The real software arguments: above 4096 wide, hardware H.264 refuses as a missing one does.
     #[test]
     fn the_software_encoder_takes_what_the_hardware_refuses() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("wide.mkv");
-        make(&["-f", "lavfi", "-i", "color=s=4400x64:d=0.2", "-c:v", "libvpx-vp9"], &source);
-        let made = convert(&source, &cache(dir.path()));
-        assert_eq!(own_frame(&made).ok().expect("macOS reads it").0.dimensions(), (4400, 64));
+        watched(|step| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("wide.mkv");
+            step.at("making the source");
+            make(&["-f", "lavfi", "-i", "color=s=4400x64:d=0.2", "-c:v", "libvpx-vp9"], &source);
+            step.at("converting");
+            let made = convert(&source, &cache(dir.path()));
+            step.at("reading the picture");
+            assert_eq!(own_frame(&made).ok().expect("macOS reads it").0.dimensions(), (4400, 64));
+        });
     }
 
     #[test]
     fn dropping_a_conversion_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = dir.path().join("long.mkv");
-        make(&["-f", "lavfi", "-i", "testsrc2=s=640x360:d=60", "-c:v", "mpeg4"], &source);
-        let cache = cache(dir.path());
-        let mut conversion = Conversion::start(&find().unwrap(), &source, &cache).unwrap();
-        let start = Instant::now();
-        // Bytes, not only the file: an encoder that fails to open leaves it empty, and is replaced.
-        let filled = |name: &String| std::fs::metadata(cache.dir().join(name)).is_ok_and(|m| m.len() > 0);
-        let written = || files(&cache).iter().any(filled);
-        while !written() {
-            assert!(matches!(conversion.poll(), Progress::Running(_)));
-            assert!(start.elapsed() < WAIT, "nothing written");
-            thread::sleep(Duration::from_millis(2));
-        }
-        let pid = pid(&conversion);
-        assert!(is_alive(&pid));
-        drop(conversion);
-        assert!(!is_alive(&pid));
-        assert!(files(&cache).is_empty(), "{:?}", files(&cache));
+        watched(|step| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("long.mkv");
+            step.at("making the source");
+            make(&["-f", "lavfi", "-i", "testsrc2=s=640x360:d=60", "-c:v", "mpeg4"], &source);
+            step.at("starting");
+            let cache = cache(dir.path());
+            let mut conversion = Conversion::start(&find().unwrap(), &source, &cache).unwrap();
+            step.at("waiting for bytes");
+            let start = Instant::now();
+            // Bytes, not only the file: an encoder that fails to open leaves it empty, and is replaced.
+            let filled = |name: &String| std::fs::metadata(cache.dir().join(name)).is_ok_and(|m| m.len() > 0);
+            let written = || files(&cache).iter().any(filled);
+            while !written() {
+                assert!(matches!(conversion.poll(), Progress::Running(_)));
+                assert!(start.elapsed() < WAIT, "nothing written");
+                thread::sleep(Duration::from_millis(2));
+            }
+            let pid = pid(&conversion);
+            assert!(is_alive(&pid));
+            step.at("dropping");
+            drop(conversion);
+            assert!(!is_alive(&pid));
+            assert!(files(&cache).is_empty(), "{:?}", files(&cache));
+        });
     }
 
     #[test]
     fn two_conversions_of_one_file_both_finish() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path());
-        let tools = find().unwrap();
-        let source = fixture("vp9_opus.webm");
-        let mut both = [(); 2].map(|()| Conversion::start(&tools, &source, &cache).unwrap());
-        let made = both.each_mut().map(|c| match finish(c) {
-            Progress::Done(made) => made,
-            _ => panic!("failed"),
+        watched(|step| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let tools = find().unwrap();
+            let source = fixture("vp9_opus.webm");
+            let mut both = [(); 2].map(|()| Conversion::start(&tools, &source, &cache).unwrap());
+            step.at("converting");
+            let made = both.each_mut().map(|c| match finish(c) {
+                Progress::Done(made) => made,
+                _ => panic!("failed"),
+            });
+            assert_eq!(made[0], made[1]);
+            assert_eq!(files(&cache), [made[0].file_name().unwrap().to_str().unwrap()]);
+            assert!(matches!(both[0].poll(), Progress::Done(_)), "asked again");
         });
-        assert_eq!(made[0], made[1]);
-        assert_eq!(files(&cache), [made[0].file_name().unwrap().to_str().unwrap()]);
-        assert!(matches!(both[0].poll(), Progress::Done(_)), "asked again");
     }
 
     #[test]
     fn a_failed_conversion_leaves_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path());
-        let source = own_copy(dir.path());
-        for body in [
-            // A full disk, say.
-            "printf part > \"$out\"; exit 1",
-            // Success without a file.
-            "exit 0",
-            // The source changes under FFmpeg, then vanishes.
-            "printf whole > \"$out\"; echo more >> \"$(dirname \"$0\")/a.mkv\"",
-            "printf whole > \"$out\"; rm \"$(dirname \"$0\")/a.mkv\"",
-        ] {
-            let tools = fake(dir.path(), body);
-            let mut conversion = Conversion::start(&tools, &source, &cache).unwrap();
-            let end = finish(&mut conversion);
-            assert!(matches!(end, Progress::Failed(DecodeError::Media(m)) if m == CONVERSION_FAILED), "{body}");
-            assert!(matches!(conversion.poll(), Progress::Failed(_)), "asked again");
-            assert!(files(&cache).is_empty(), "{body}: {:?}", files(&cache));
-        }
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let source = own_copy(dir.path());
+            for body in [
+                // A full disk, say.
+                "printf part > \"$out\"; exit 1",
+                // Success without a file.
+                "exit 0",
+                // The source changes under FFmpeg, then vanishes.
+                "printf whole > \"$out\"; echo more >> \"$(dirname \"$0\")/a.mkv\"",
+                "printf whole > \"$out\"; rm \"$(dirname \"$0\")/a.mkv\"",
+            ] {
+                let tools = fake(dir.path(), body);
+                let mut conversion = Conversion::start(&tools, &source, &cache).unwrap();
+                let end = finish(&mut conversion);
+                assert!(matches!(end, Progress::Failed(DecodeError::Media(m)) if m == CONVERSION_FAILED), "{body}");
+                assert!(matches!(conversion.poll(), Progress::Failed(_)), "asked again");
+                assert!(files(&cache).is_empty(), "{body}: {:?}", files(&cache));
+            }
+        });
     }
 
     #[test]
     fn a_cache_that_cannot_be_written_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path());
-        let mode = |mode| std::fs::set_permissions(cache.dir(), std::fs::Permissions::from_mode(mode)).unwrap();
-        mode(0o500);
-        let mut conversion = Conversion::start(&find().unwrap(), &fixture("vp9_opus.webm"), &cache).unwrap();
-        let end = finish(&mut conversion);
-        mode(0o700);
-        assert!(matches!(end, Progress::Failed(_)) && files(&cache).is_empty());
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let mode = |mode| std::fs::set_permissions(cache.dir(), std::fs::Permissions::from_mode(mode)).unwrap();
+            mode(0o500);
+            let mut conversion = Conversion::start(&find().unwrap(), &fixture("vp9_opus.webm"), &cache).unwrap();
+            let end = finish(&mut conversion);
+            mode(0o700);
+            assert!(matches!(end, Progress::Failed(_)) && files(&cache).is_empty());
+        });
     }
 
     #[test]
     fn a_conversion_that_stops_moving_is_stopped() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path());
-        // Moves once, then keeps saying the same thing.
-        let body = "printf part > \"$out\"; while :; do echo out_time_us=500000; sleep 0.05; done";
-        let tools = fake(dir.path(), body);
-        let mut conversion = Conversion::start(&tools, &fixture("h264_aac.mkv"), &cache).unwrap();
-        let pid = pid(&conversion);
-        let start = Instant::now();
-        while !matches!(conversion.poll(), Progress::Running(1..)) {
-            assert!(start.elapsed() < WAIT, "no progress read");
-            thread::sleep(Duration::from_millis(5));
-        }
-        conversion.stall = Duration::from_millis(300);
-        assert!(matches!(finish(&mut conversion), Progress::Failed(_)));
-        assert!(!is_alive(&pid) && files(&cache).is_empty());
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            // Moves once, then keeps saying the same thing.
+            let body = "printf part > \"$out\"; while :; do echo out_time_us=500000; sleep 0.05; done";
+            let tools = fake(dir.path(), body);
+            let mut conversion = Conversion::start(&tools, &fixture("h264_aac.mkv"), &cache).unwrap();
+            let pid = pid(&conversion);
+            let start = Instant::now();
+            while !matches!(conversion.poll(), Progress::Running(1..)) {
+                assert!(start.elapsed() < WAIT, "no progress read");
+                thread::sleep(Duration::from_millis(5));
+            }
+            conversion.stall = Duration::from_millis(300);
+            assert!(matches!(finish(&mut conversion), Progress::Failed(_)));
+            assert!(!is_alive(&pid) && files(&cache).is_empty());
+        });
+    }
+
+    /// A fake encoder: the software arguments run `software`, the others `hardware`.
+    fn two_encoders(dir: &Path, hardware: &str, software: &str) -> Tools {
+        let body = format!("case \"$*\" in\n*'-require_sw 1'*) {software};;\n*) {hardware};;\nesac");
+        fake(dir, &body)
+    }
+
+    /// Starts a conversion that needs encoding, with short limits for the hardware attempt.
+    fn hurried(tools: &Tools, cache: &Converted) -> Conversion {
+        let mut conversion = Conversion::start(tools, &fixture("vp9_opus.webm"), cache).unwrap();
+        conversion.first_frame = Duration::from_millis(500);
+        conversion
+    }
+
+    #[test]
+    fn a_hardware_encoder_that_hangs_is_replaced_by_the_software_one() {
+        watched(|step| {
+            let hangs = [
+                // Nothing at all.
+                "exec /bin/sleep 600",
+                // Sound moves, never a picture.
+                "while :; do echo out_time_us=$((i=i+1)); sleep 0.05; done",
+                // Deaf to everything but SIGKILL.
+                "trap '' TERM INT HUP QUIT; exec /bin/sleep 600",
+            ];
+            for hang in hangs {
+                step.at(hang);
+                let dir = tempfile::tempdir().unwrap();
+                let cache = cache(dir.path());
+                let mut conversion = hurried(&two_encoders(dir.path(), hang, "printf whole > \"$out\""), &cache);
+                let first = pid(&conversion);
+                let Progress::Done(made) = finish(&mut conversion) else { panic!("failed: {hang}") };
+                assert_eq!(std::fs::read(&made).unwrap(), b"whole", "{hang}");
+                assert!(!is_alive(&first), "{hang}");
+                assert_eq!(files(&cache).len(), 1, "{hang}: {:?}", files(&cache));
+            }
+        });
+    }
+
+    #[test]
+    fn when_both_encoders_hang_the_conversion_fails() {
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let mut conversion = hurried(&two_encoders(dir.path(), "exec /bin/sleep 600", "exec /bin/sleep 600"), &cache);
+            conversion.stall = Duration::from_millis(500);
+            assert!(matches!(finish(&mut conversion), Progress::Failed(_)));
+            assert!(files(&cache).is_empty());
+        });
+    }
+
+    #[test]
+    fn a_hardware_encoder_that_drew_has_the_common_limit_and_the_percentage_starts_over() {
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let hardware = "printf part > \"$out\"; echo frame=5; echo out_time_us=500000; exec /bin/sleep 600";
+            let tools = two_encoders(dir.path(), hardware, "sleep 1; printf whole > \"$out\"");
+            let mut conversion = Conversion::start(&tools, &fixture("vp9_opus.webm"), &cache).unwrap();
+            // Past the first-picture limit, were it still to apply. Long for a slow start of the
+            // second script, which has drawn nothing when it writes.
+            conversion.first_frame = Duration::from_secs(2);
+            conversion.stall = Duration::from_secs(5);
+            let first = pid(&conversion);
+            let start = Instant::now();
+            let mut shown = Vec::new();
+            while let Progress::Running(percent) = conversion.poll() {
+                assert!(start.elapsed() < WAIT, "still converting");
+                if shown.last() != Some(&percent) {
+                    shown.push(percent);
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(matches!(conversion.poll(), Progress::Done(_)), "{shown:?}");
+            assert!(start.elapsed() >= Duration::from_secs(5) && !is_alive(&first), "{shown:?}");
+            assert!(matches!(shown[..], [.., before, 0] if before > 0), "{shown:?}");
+        });
+    }
+
+    #[test]
+    fn a_child_that_survives_its_kill_is_left_behind() {
+        watched(|step| {
+            let registry: &'static Registry = Box::leak(Box::new(Registry { signal: |_| {}, ..Registry::new() }));
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let tools = fake(dir.path(), "printf part > \"$out\"; exec /bin/sleep 600");
+            let conversion = Conversion::start_in(registry, &tools, &fixture("vp9_opus.webm"), &cache).unwrap();
+            let pid = pid(&conversion);
+            step.at("waiting for the file");
+            let start = Instant::now();
+            while files(&cache).is_empty() {
+                assert!(start.elapsed() < WAIT, "nothing written");
+                thread::sleep(Duration::from_millis(2));
+            }
+            step.at("dropping");
+            let dropped = Instant::now();
+            drop(conversion);
+            assert!(dropped.elapsed() >= REAP && is_alive(&pid) && files(&cache).is_empty());
+            assert_eq!(registry.lock().running.len(), 1);
+            assert!(Command::new("/bin/kill").args(["-KILL", &pid]).status().unwrap().success());
+            // The next spawns take it out, once it is gone.
+            step.at("spawning again");
+            let start = Instant::now();
+            while registry.lock().running.values().any(|t| t.left) {
+                assert!(start.elapsed() < WAIT, "never reaped");
+                drop(registry.spawn(&mut Command::new("/usr/bin/true"), None).map(|(_, out, err)| (out, err)));
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
     }
 
     #[test]
     fn stopping_all_kills_deletes_and_lets_nothing_start() {
-        let registry: &'static Registry = Box::leak(Box::new(Registry::new()));
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path());
-        let tools = fake(dir.path(), "printf part > \"$out\"; exec /bin/sleep 600");
-        let source = fixture("vp9_opus.webm");
-        let mut conversion = Conversion::start_in(registry, &tools, &source, &cache).unwrap();
-        let pid = pid(&conversion);
-        let start = Instant::now();
-        while files(&cache).is_empty() {
-            assert!(start.elapsed() < WAIT, "nothing written");
-            thread::sleep(Duration::from_millis(2));
-        }
-        registry.stop_all();
-        assert!(!is_alive(&pid) && files(&cache).is_empty());
-        // No second attempt in software either.
-        assert!(matches!(finish(&mut conversion), Progress::Failed(_)));
-        assert!(Conversion::start_in(registry, &tools, &source, &cache).is_err());
-        assert!(registry.spawn(&mut Command::new("/usr/bin/true"), None).is_err());
-        assert!(files(&cache).is_empty());
+        watched(|_| {
+            let registry: &'static Registry = Box::leak(Box::new(Registry::new()));
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let tools = fake(dir.path(), "printf part > \"$out\"; exec /bin/sleep 600");
+            let source = fixture("vp9_opus.webm");
+            let mut conversion = Conversion::start_in(registry, &tools, &source, &cache).unwrap();
+            let pid = pid(&conversion);
+            let start = Instant::now();
+            while files(&cache).is_empty() {
+                assert!(start.elapsed() < WAIT, "nothing written");
+                thread::sleep(Duration::from_millis(2));
+            }
+            registry.stop_all();
+            assert!(!is_alive(&pid) && files(&cache).is_empty());
+            // No second attempt in software either.
+            assert!(matches!(finish(&mut conversion), Progress::Failed(_)));
+            assert!(Conversion::start_in(registry, &tools, &source, &cache).is_err());
+            assert!(registry.spawn(&mut Command::new("/usr/bin/true"), None).is_err());
+            assert!(files(&cache).is_empty());
+        });
     }
 }
