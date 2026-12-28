@@ -32,5 +32,9 @@ pub(crate) fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) 
     std::thread::spawn(move || {
         let _ = tx.send(f());
     });
-    rx.recv_timeout(std::time::Duration::from_secs(30)).expect("media call did not finish")
+    match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+        Ok(done) => done,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => backend::watch::stuck("media call still running after 30 s"),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("media call panicked"),
+    }
 }

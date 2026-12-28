@@ -109,7 +109,9 @@ jobs:
           encode allow_sw_rate -allow_sw 1 -b:v 2M
           encode require_sw -require_sw 1 -b:v 2M
           true
+      # The suite takes a minute: past this, a media call never returned.
       - run: cargo test --locked
+        timeout-minutes: 20
 
   clippy-macos:
     runs-on: macos-latest

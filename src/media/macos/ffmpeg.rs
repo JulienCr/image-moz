@@ -33,6 +33,8 @@ const CONVERSION_STALL: Duration = Duration::from_secs(120);
 /// For the hardware encoder's first picture, which takes a second or two. Past it, the software
 /// encoder takes over: pictures out prove that the hardware one works.
 const FIRST_FRAME: Duration = Duration::from_secs(10);
+/// What an encoder is given to end after `SIGTERM`, before `SIGKILL`: 4K takes 0.5 s on an M3.
+const GRACE: Duration = Duration::from_secs(1);
 /// How long a killed child is waited for: one stuck in the kernel outlives `SIGKILL`.
 const REAP: Duration = Duration::from_secs(2);
 const CONVERSION_FAILED: &str = "Conversion impossible par FFmpeg";
@@ -294,8 +296,10 @@ fn collect(command: &mut Command, ceiling: u64) -> Result<(Vec<u8>, bool), Decod
 /// and killed here, under the lock: none is signalled once its pid is free for another process.
 struct Registry {
     children: Mutex<Children>,
-    /// How a child is ended: `SIGKILL`, except in the test of one that survives it.
-    signal: fn(&mut Child),
+    /// How a child is asked to end, then made to: `SIGTERM` and `SIGKILL`, except in the test of one
+    /// that survives both.
+    ask: fn(&mut Child),
+    kill: fn(&mut Child),
 }
 
 struct Children {
@@ -313,13 +317,29 @@ struct Tracked {
     left: bool,
 }
 
+fn ask(child: &mut Child) {
+    // Not reaped, so the pid is still its own: only this module waits, under the lock.
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: `kill` takes two integers and touches no memory.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    }
+}
+
 fn kill(child: &mut Child) {
     let _ = child.kill();
 }
 
+/// Waits `limit` at most for `children` to end.
+fn wait_for(children: &mut BTreeMap<u64, Tracked>, limit: Duration) {
+    let deadline = Instant::now() + limit;
+    while children.values_mut().any(|t| matches!(t.child.try_wait(), Ok(None))) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
 impl Registry {
     const fn new() -> Self {
-        Self { children: Mutex::new(Children { stopped: false, last: 0, running: BTreeMap::new() }), signal: kill }
+        Self { children: Mutex::new(Children { stopped: false, last: 0, running: BTreeMap::new() }), ask, kill }
     }
 
     fn lock(&self) -> MutexGuard<'_, Children> {
@@ -353,28 +373,34 @@ impl Registry {
     fn stop_all(&self) {
         let mut children = self.lock();
         children.stopped = true;
+        // Encoders, known by the file they write, are asked first: killing one may upset VideoToolbox.
         for tracked in children.running.values_mut() {
-            (self.signal)(&mut tracked.child);
+            match &tracked.partial {
+                Some(partial) => {
+                    let _ = std::fs::remove_file(partial);
+                    (self.ask)(&mut tracked.child);
+                }
+                None => (self.kill)(&mut tracked.child),
+            }
+        }
+        wait_for(&mut children.running, GRACE);
+        for tracked in children.running.values_mut() {
+            (self.kill)(&mut tracked.child);
         }
         // A child stuck in the kernel must not keep the app from quitting.
-        let deadline = Instant::now() + REAP;
-        for tracked in children.running.values_mut() {
-            while matches!(tracked.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(1));
-            }
-            if let Some(partial) = &tracked.partial {
-                let _ = std::fs::remove_file(partial);
-            }
+        wait_for(&mut children.running, REAP);
+        for partial in children.running.values().filter_map(|t| t.partial.as_ref()) {
+            let _ = std::fs::remove_file(partial);
         }
     }
 }
 
-/// Kills every child and deletes the partial files; nothing starts afterwards.
+/// Ends every child and deletes the partial files; nothing starts afterwards.
 pub fn stop_all() {
     RUNNING.stop_all();
 }
 
-/// A registered child: killed, waited for and forgotten when dropped, whatever ended the run.
+/// A registered child: ended, waited for and forgotten when dropped, whatever ended the run.
 struct Running {
     registry: &'static Registry,
     id: u64,
@@ -387,17 +413,37 @@ impl Running {
             None => Err(io::Error::other("the child is gone")),
         }
     }
+
+    fn send(&self, signal: fn(&mut Child)) {
+        if let Some(tracked) = self.registry.lock().running.get_mut(&self.id) {
+            signal(&mut tracked.child);
+        }
+    }
+
+    /// Whether the child ends within `limit`. The lock is released between two looks, for the others.
+    fn ends_within(&self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        while matches!(self.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        true
+    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(tracked) = self.registry.lock().running.get_mut(&self.id) {
-            (self.registry.signal)(&mut tracked.child);
+        let partial = self.registry.lock().running.get(&self.id).and_then(|t| t.partial.clone());
+        if let Some(partial) = &partial {
+            // Unlinked first, so that FFmpeg has nothing left to finish.
+            let _ = std::fs::remove_file(partial);
+            self.send(self.registry.ask);
         }
-        // The lock is released between two looks, for the other children.
-        let deadline = Instant::now() + REAP;
-        while matches!(self.try_wait(), Ok(None)) && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(1));
+        if partial.is_none() || !self.ends_within(GRACE) {
+            self.send(self.registry.kill);
+            self.ends_within(REAP);
         }
         let mut children = self.registry.lock();
         let Some(tracked) = children.running.get_mut(&self.id) else { return };
@@ -596,7 +642,7 @@ impl Conversion {
     }
 
     /// Where the conversion is. A stuck FFmpeg is only noticed from here; ending one that does not
-    /// die takes [`REAP`], and nothing else waits for it.
+    /// die takes [`GRACE`] and [`REAP`], and nothing else waits for it.
     pub fn poll(&mut self) -> Progress {
         if self.done {
             return Progress::Done(self.target.clone());
@@ -771,11 +817,10 @@ fn encoding_args(probe: &Probe, source: &Path, partial: &Path, software: bool) -
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::io::Write;
-
     use super::*;
     use crate::media::fixture;
     use crate::media::macos::reader::{own_frame, own_waveform};
+    use crate::media::macos::watch::{Step, stuck, watched};
 
     /// Writes `path` with the FFmpeg these tests cannot do without.
     pub fn make(args: &[&str], path: &Path) {
@@ -986,69 +1031,6 @@ pub(crate) mod tests {
 
     /// Above the first-picture and stall limits of the hardware attempt, then an encoding.
     const WAIT: Duration = Duration::from_secs(60);
-    const TEST_LIMIT: Duration = Duration::from_secs(150);
-
-    /// Where a test is, to say so if it never ends.
-    #[derive(Clone, Default)]
-    struct Step(Arc<Mutex<String>>);
-
-    impl Step {
-        fn at(&self, what: impl Into<String>) {
-            *self.0.lock().unwrap() = what.into();
-        }
-    }
-
-    /// Runs `test` on its own thread. Past [`TEST_LIMIT`] it fails, saying where it was, and leaves
-    /// the thread behind: a call into the system that never returns cannot be interrupted.
-    fn watched(test: impl FnOnce(&Step) + Send + 'static) {
-        let step = Step::default();
-        let (done, over) = mpsc::channel::<()>();
-        let at = step.clone();
-        let name = thread::current().name().unwrap_or("test").to_owned();
-        let thread = thread::Builder::new().name(name).spawn(move || {
-            let _done = done;
-            test(&at);
-        });
-        let thread = thread.unwrap();
-        if over.recv_timeout(TEST_LIMIT) == Err(RecvTimeoutError::Timeout) {
-            let at = step.0.lock().unwrap().clone();
-            stuck(&format!("still running after {TEST_LIMIT:?}, at: {at}"));
-        }
-        if let Err(panic) = thread.join() {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    /// Fails with `what`, then this process's children and the stacks of its threads. `what` goes
-    /// to stderr first, past libtest's capture, in case the rest never comes.
-    fn stuck(what: &str) -> ! {
-        let _ = writeln!(io::stderr(), "{what}");
-        let me = std::process::id().to_string();
-        let processes = output(Command::new("/bin/ps").args(["-A", "-o", "pid=,ppid=,stat=,time=,command="]));
-        let children: Vec<&str> = processes.lines().filter(|l| l.split_whitespace().nth(1) == Some(&me)).collect();
-        let stacks = output(Command::new("/usr/bin/sample").args([&me, "1", "-mayDie"]));
-        let stacks: Vec<&str> = stacks.lines().take_while(|l| !l.starts_with("Binary Images")).take(400).collect();
-        panic!("{what}\nchildren:\n{}\nstacks:\n{}", children.join("\n"), stacks.join("\n"));
-    }
-
-    /// What `command` says within 20 s; one that does not end is killed and left.
-    fn output(command: &mut Command) -> String {
-        let mut run = || -> io::Result<String> {
-            // A file, not a pipe: nothing to wait for if the command never ends.
-            let said = tempfile::NamedTempFile::new()?;
-            let mut child = command.stdout(said.reopen()?).stderr(Stdio::null()).spawn()?;
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while child.try_wait()?.is_none() {
-                if Instant::now() > deadline {
-                    child.kill()?;
-                    return Ok("(did not end)".into());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            std::fs::read_to_string(said.path())
-        };
-        run().unwrap_or_else(|e| e.to_string())
-    }
 
     fn cache(dir: &Path) -> Converted {
         Converted::open(dir.join("cache")).unwrap()
@@ -1399,7 +1381,7 @@ pub(crate) mod tests {
     #[test]
     fn a_child_that_survives_its_kill_is_left_behind() {
         watched(|step| {
-            let registry: &'static Registry = Box::leak(Box::new(Registry { signal: |_| {}, ..Registry::new() }));
+            let registry: &'static Registry = Box::leak(Box::new(Registry { ask: |_| {}, kill: |_| {}, ..Registry::new() }));
             let dir = tempfile::tempdir().unwrap();
             let cache = cache(dir.path());
             let tools = fake(dir.path(), "printf part > \"$out\"; exec /bin/sleep 600");
@@ -1414,7 +1396,7 @@ pub(crate) mod tests {
             step.at("dropping");
             let dropped = Instant::now();
             drop(conversion);
-            assert!(dropped.elapsed() >= REAP && is_alive(&pid) && files(&cache).is_empty());
+            assert!(dropped.elapsed() >= GRACE + REAP && is_alive(&pid) && files(&cache).is_empty());
             assert_eq!(registry.lock().running.len(), 1);
             assert!(Command::new("/bin/kill").args(["-KILL", &pid]).status().unwrap().success());
             // The next spawns take it out, once it is gone.
@@ -1424,6 +1406,38 @@ pub(crate) mod tests {
                 assert!(start.elapsed() < WAIT, "never reaped");
                 drop(registry.spawn(&mut Command::new("/usr/bin/true"), None).map(|(_, out, err)| (out, err)));
                 thread::sleep(Duration::from_millis(20));
+            }
+        });
+    }
+
+    #[test]
+    fn an_encoder_is_asked_to_end_before_it_is_killed() {
+        watched(|step| {
+            let dir = tempfile::tempdir().unwrap();
+            let cache = cache(dir.path());
+            let asked = dir.path().join("ffmpeg.asked");
+            let obeys = "trap 'echo > \"$0.asked\"; exit 255' TERM; printf part > \"$out\"; while :; do sleep 0.05; done";
+            let deaf = "trap '' TERM; printf part > \"$out\"; exec /bin/sleep 600";
+            for (body, hears) in [(obeys, true), (deaf, false)] {
+                for quitting in [false, true] {
+                    step.at(format!("heard: {hears}, quitting: {quitting}"));
+                    let registry: &'static Registry = Box::leak(Box::new(Registry::new()));
+                    let tools = fake(dir.path(), body);
+                    let conversion = Conversion::start_in(registry, &tools, &fixture("vp9_opus.webm"), &cache).unwrap();
+                    let pid = pid(&conversion);
+                    let start = Instant::now();
+                    while files(&cache).is_empty() {
+                        assert!(start.elapsed() < WAIT, "nothing written");
+                        thread::sleep(Duration::from_millis(2));
+                    }
+                    if quitting {
+                        registry.stop_all();
+                    } else {
+                        drop(conversion);
+                    }
+                    assert!(!is_alive(&pid) && files(&cache).is_empty(), "heard: {hears}, quitting: {quitting}");
+                    assert_eq!(std::fs::remove_file(&asked).is_ok(), hears, "quitting: {quitting}");
+                }
             }
         });
     }

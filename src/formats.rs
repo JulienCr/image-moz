@@ -363,8 +363,8 @@ mod tests {
     #[test]
     fn decode_video_returns_a_frame_and_the_duration() {
         let path = media_fixture("h264_aac.mp4");
-        assert_eq!(dimensions(&path).unwrap(), (160, 90));
-        let decoded = decode(&path).unwrap();
+        let (size, decoded) = crate::media::within(move || (dimensions(&path).unwrap(), decode(&path).unwrap()));
+        assert_eq!(size, (160, 90));
         assert_eq!(decoded.image.dimensions(), (160, 90));
         assert!(is_close(decoded.image.get_pixel(40, 60), RED, 60));
         assert!(is_close(decoded.image.get_pixel(120, 60), BLUE, 60));
@@ -376,7 +376,7 @@ mod tests {
     #[test]
     fn decode_audio_returns_a_waveform_and_dimensions_skip_reading() {
         assert_eq!(dimensions(Path::new("missing.mp3")).unwrap(), media::WAVEFORM_SIZE);
-        let decoded = decode(&media_fixture("tone.ogg")).unwrap();
+        let decoded = crate::media::within(|| decode(&media_fixture("tone.ogg")).unwrap());
         assert_eq!(decoded.image.dimensions(), media::WAVEFORM_SIZE);
         assert!(decoded.duration.is_some());
     }

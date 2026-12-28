@@ -58,53 +58,63 @@ mod tests {
 
     #[test]
     fn every_container_decodes_the_same_upright_picture() {
-        for &name in READ {
-            let Some((image, duration)) = frame_or_skip(name) else { continue };
-            assert_eq!(image.dimensions(), (160, 90), "{name}");
-            let seconds = duration.unwrap_or_default().as_secs_f32();
-            assert!((0.9..1.2).contains(&seconds), "{name}: {duration:?}");
-            assert!(is_close(&image, (40, 60), RED), "{name} left");
-            assert!(is_close(&image, (120, 60), BLUE), "{name} right");
-            assert!(is_close(&image, (80, 4), GREEN), "{name} top");
-            // 90 lines is not a multiple of 16: the last ones must be picture, not padding.
-            assert!(is_close(&image, (40, 89), RED), "{name} last row");
-            assert!(is_close(&image, (120, 89), BLUE), "{name} last row");
-            assert_eq!(video_dimensions(&fixture(name)).unwrap(), (160, 90), "{name}");
-        }
+        within(|| {
+            for &name in READ {
+                let Some((image, duration)) = frame_or_skip(name) else { continue };
+                assert_eq!(image.dimensions(), (160, 90), "{name}");
+                let seconds = duration.unwrap_or_default().as_secs_f32();
+                assert!((0.9..1.2).contains(&seconds), "{name}: {duration:?}");
+                assert!(is_close(&image, (40, 60), RED), "{name} left");
+                assert!(is_close(&image, (120, 60), BLUE), "{name} right");
+                assert!(is_close(&image, (80, 4), GREEN), "{name} top");
+                // 90 lines is not a multiple of 16: the last ones must be picture, not padding.
+                assert!(is_close(&image, (40, 89), RED), "{name} last row");
+                assert!(is_close(&image, (120, 89), BLUE), "{name} last row");
+                assert_eq!(video_dimensions(&fixture(name)).unwrap(), (160, 90), "{name}");
+            }
+        });
     }
 
     #[test]
     fn rotation_metadata_is_applied_once() {
-        let (image, _) = video_frame(&fixture("rot90.mp4")).unwrap();
-        assert_eq!(image.dimensions(), (90, 160));
-        assert_eq!(video_dimensions(&fixture("rot90.mp4")).unwrap(), (90, 160));
-        assert!(is_close(&image, (30, 20), RED));
-        assert!(is_close(&image, (30, 140), BLUE));
-        assert!(is_close(&image, (86, 80), GREEN));
+        within(|| {
+            let (image, _) = video_frame(&fixture("rot90.mp4")).unwrap();
+            assert_eq!(image.dimensions(), (90, 160));
+            assert_eq!(video_dimensions(&fixture("rot90.mp4")).unwrap(), (90, 160));
+            assert!(is_close(&image, (30, 20), RED));
+            assert!(is_close(&image, (30, 140), BLUE));
+            assert!(is_close(&image, (86, 80), GREEN));
+        });
     }
 
     #[test]
     fn names_with_accents_and_url_characters_decode() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("été #1 100% clip.mp4");
-        std::fs::copy(fixture("h264_aac.mp4"), &path).unwrap();
-        assert_eq!(video_frame(&path).unwrap().0.dimensions(), (160, 90));
+        within(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("été #1 100% clip.mp4");
+            std::fs::copy(fixture("h264_aac.mp4"), &path).unwrap();
+            assert_eq!(video_frame(&path).unwrap().0.dimensions(), (160, 90));
+        });
     }
 
     #[test]
     fn a_video_container_without_video_gets_a_waveform() {
-        let path = fixture(SOUND_ONLY);
-        assert_eq!(video_dimensions(&path).unwrap(), WAVEFORM_SIZE);
-        let (image, duration) = video_frame(&path).unwrap();
-        assert_eq!(image.dimensions(), WAVEFORM_SIZE);
-        assert!(duration.is_some());
+        within(|| {
+            let path = fixture(SOUND_ONLY);
+            assert_eq!(video_dimensions(&path).unwrap(), WAVEFORM_SIZE);
+            let (image, duration) = video_frame(&path).unwrap();
+            assert_eq!(image.dimensions(), WAVEFORM_SIZE);
+            assert!(duration.is_some());
+        });
     }
 
     #[test]
     fn frame_comes_from_the_tenth_of_the_clip() {
-        let (image, duration) = video_frame(&fixture("steps.mp4")).unwrap();
-        assert!(duration.unwrap() >= Duration::from_millis(950));
-        assert!(is_close(&image, (80, 45), RED));
+        within(|| {
+            let (image, duration) = video_frame(&fixture("steps.mp4")).unwrap();
+            assert!(duration.unwrap() >= Duration::from_millis(950));
+            assert!(is_close(&image, (80, 45), RED));
+        });
     }
 
     #[test]

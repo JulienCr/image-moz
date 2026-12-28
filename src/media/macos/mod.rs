@@ -6,6 +6,8 @@ mod engine;
 mod ffmpeg;
 pub(super) mod reader;
 mod settle;
+#[cfg(test)]
+pub(super) mod watch;
 
 use std::fs::File;
 use std::path::Path;

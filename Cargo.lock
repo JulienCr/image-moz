@@ -1977,6 +1977,7 @@ dependencies = [
  "glam",
  "gltf",
  "image",
+ "libc",
  "libtest-mimic",
  "log",
  "notify",

@@ -273,79 +273,90 @@ pub(crate) mod fixtures {
 mod tests {
     use super::*;
     use crate::media::macos::ffmpeg::tests::make;
-    use crate::media::{fixture, within};
+    use crate::media::macos::watch::watched;
+    use crate::media::fixture;
 
     const VP9: [&str; 8] =
         ["-f", "lavfi", "-i", "color=c=red:s=160x90:r=30:d=1", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p"];
 
     #[test]
     fn a_picture_macos_cannot_decode_comes_from_ffmpeg() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("vp9.mp4");
-        make(&VP9, &path);
-        assert!(matches!(own_frame(&path), Err(Refused::Failed(DecodeError::Media(_)))));
-        let (image, duration) = video_frame(&path).unwrap();
-        assert_eq!(image.dimensions(), (160, 90));
-        let [r, g, b, a] = image.get_pixel(80, 45).0;
-        assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
-        assert!(duration.is_some());
-        assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("vp9.mp4");
+            make(&VP9, &path);
+            assert!(matches!(own_frame(&path), Err(Refused::Failed(DecodeError::Media(_)))));
+            let (image, duration) = video_frame(&path).unwrap();
+            assert_eq!(image.dimensions(), (160, 90));
+            let [r, g, b, a] = image.get_pixel(80, 45).0;
+            assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
+            assert!(duration.is_some());
+            assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
+        });
     }
 
     #[test]
     fn any_file_name_reaches_ffmpeg_as_a_file() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["-y.mkv", "a:b.mkv", "100% %d.mkv", "l'été.mkv", "concat:x|y.mkv", "http:x.webm"] {
-            let path = dir.path().join(name);
-            let source = if name.ends_with("webm") { "vp9_opus.webm" } else { "h264_aac.mkv" };
-            std::fs::copy(fixture(source), &path).unwrap();
-            assert_eq!(video_frame(&path).unwrap().0.dimensions(), (160, 90), "{name}");
-            assert_eq!(waveform(&path).unwrap().0.dimensions(), WAVEFORM_SIZE, "{name}");
-        }
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            for name in ["-y.mkv", "a:b.mkv", "100% %d.mkv", "l'été.mkv", "concat:x|y.mkv", "http:x.webm"] {
+                let path = dir.path().join(name);
+                let source = if name.ends_with("webm") { "vp9_opus.webm" } else { "h264_aac.mkv" };
+                std::fs::copy(fixture(source), &path).unwrap();
+                assert_eq!(video_frame(&path).unwrap().0.dimensions(), (160, 90), "{name}");
+                assert_eq!(waveform(&path).unwrap().0.dimensions(), WAVEFORM_SIZE, "{name}");
+            }
+        });
     }
 
     #[test]
     fn wide_pixels_and_rotation_match_what_is_announced() {
-        let dir = tempfile::tempdir().unwrap();
-        let wide = dir.path().join("wide.mkv");
-        make(&["-f", "lavfi", "-i", "color=s=160x90:d=0.2,setsar=2", "-c:v", "libx264"], &wide);
-        let turned = dir.path().join("turned.mkv");
-        make(&["-display_rotation", "-90", "-i", wide.to_str().unwrap(), "-c", "copy"], &turned);
-        // Fractions of a pixel: 872.7 wide, 1166.7 tall.
-        let fraction = |name: &str, source: &str| {
-            let path = dir.path().join(name);
-            make(&["-f", "lavfi", "-i", source, "-c:v", "libx264"], &path);
-            path
-        };
-        let broad = fraction("broad.mkv", "color=s=720x576:d=0.2,setsar=40/33");
-        let narrow = fraction("narrow.mkv", "color=s=1000x500:d=0.2,setsar=3/7");
-        for (path, size) in [(wide, (320, 90)), (turned, (90, 320)), (broad, (873, 576)), (narrow, (1000, 1167))] {
-            assert_eq!(video_dimensions(&path).unwrap(), size);
-            assert_eq!(video_frame(&path).unwrap().0.dimensions(), size);
-        }
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let wide = dir.path().join("wide.mkv");
+            make(&["-f", "lavfi", "-i", "color=s=160x90:d=0.2,setsar=2", "-c:v", "libx264"], &wide);
+            let turned = dir.path().join("turned.mkv");
+            make(&["-display_rotation", "-90", "-i", wide.to_str().unwrap(), "-c", "copy"], &turned);
+            // Fractions of a pixel: 872.7 wide, 1166.7 tall.
+            let fraction = |name: &str, source: &str| {
+                let path = dir.path().join(name);
+                make(&["-f", "lavfi", "-i", source, "-c:v", "libx264"], &path);
+                path
+            };
+            let broad = fraction("broad.mkv", "color=s=720x576:d=0.2,setsar=40/33");
+            let narrow = fraction("narrow.mkv", "color=s=1000x500:d=0.2,setsar=3/7");
+            for (path, size) in [(wide, (320, 90)), (turned, (90, 320)), (broad, (873, 576)), (narrow, (1000, 1167))] {
+                assert_eq!(video_dimensions(&path).unwrap(), size);
+                assert_eq!(video_frame(&path).unwrap().0.dimensions(), size);
+            }
+        });
     }
 
     #[test]
     fn prores_is_decoded() {
-        let (image, _) = crate::media::reader::video_frame(&fixture("prores.mov")).unwrap();
-        assert_eq!(image.dimensions(), (160, 90));
-        let [r, g, b, a] = image.get_pixel(80, 45).0;
-        assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
+        watched(|_| {
+            let (image, _) = crate::media::reader::video_frame(&fixture("prores.mov")).unwrap();
+            assert_eq!(image.dimensions(), (160, 90));
+            let [r, g, b, a] = image.get_pixel(80, 45).0;
+            assert!(r > 200 && g < 60 && b < 60 && a == 255, "{:?}", [r, g, b, a]);
+        });
     }
 
     #[test]
     fn only_a_format_without_any_track_is_refused_by_macos() {
-        for name in ["h264_aac.mkv", "audio_only.mkv", "av1_opus.webm", "vp9_opus.webm"] {
-            assert!(matches!(own_frame(&fixture(name)), Err(Refused::ByMacos)), "{name}");
-        }
-        let missing = own_frame(&fixture("missing.mp4"));
-        assert!(matches!(missing, Err(Refused::Failed(DecodeError::Io(_)))));
-        assert!(matches!(own_waveform(&fixture("steps.mp4")), Err(Refused::Failed(_))));
+        watched(|_| {
+            for name in ["h264_aac.mkv", "audio_only.mkv", "av1_opus.webm", "vp9_opus.webm"] {
+                assert!(matches!(own_frame(&fixture(name)), Err(Refused::ByMacos)), "{name}");
+            }
+            let missing = own_frame(&fixture("missing.mp4"));
+            assert!(matches!(missing, Err(Refused::Failed(DecodeError::Io(_)))));
+            assert!(matches!(own_waveform(&fixture("steps.mp4")), Err(Refused::Failed(_))));
+        });
     }
 
     #[test]
     fn a_file_rewritten_and_renamed_while_read_only_ends_the_reading() {
-        within(|| {
+        watched(|_| {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("a.wav");
             std::fs::copy(fixture("tone.wav"), &path).unwrap();
@@ -370,26 +381,28 @@ mod tests {
 
     #[test]
     fn half_turns_three_quarter_turns_and_mirrors_are_applied() {
-        let dir = tempfile::tempdir().unwrap();
-        let source = fixture("h264_aac.mp4");
-        // Stored: red on the left, blue on the right, a green band on top. Points are (x, y, colour).
-        let cases = [
-            ("-display_rotation", "180", (160, 90), [(40, 30, 'b'), (120, 30, 'r'), (80, 86, 'g')]),
-            ("-display_rotation", "90", (90, 160), [(60, 20, 'b'), (60, 140, 'r'), (4, 80, 'g')]),
-            ("-display_hflip", "", (160, 90), [(40, 60, 'b'), (120, 60, 'r'), (80, 4, 'g')]),
-        ];
-        for (option, value, size, points) in cases {
-            let path = dir.path().join(format!("turned{value}.mp4"));
-            let mut args = vec![option];
-            args.extend((!value.is_empty()).then_some(value));
-            args.extend(["-i", source.to_str().unwrap(), "-c", "copy"]);
-            make(&args, &path);
-            let (image, _) = own_frame(&path).ok().expect("macOS reads it");
-            assert_eq!((image.dimensions(), own_dimensions(&path).ok()), (size, Some(size)), "{option} {value}");
-            for (x, y, colour) in points {
-                assert_eq!(dominant(&image, x, y), colour, "{option} {value} at {x},{y}");
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let source = fixture("h264_aac.mp4");
+            // Stored: red on the left, blue on the right, a green band on top. Points are (x, y, colour).
+            let cases = [
+                ("-display_rotation", "180", (160, 90), [(40, 30, 'b'), (120, 30, 'r'), (80, 86, 'g')]),
+                ("-display_rotation", "90", (90, 160), [(60, 20, 'b'), (60, 140, 'r'), (4, 80, 'g')]),
+                ("-display_hflip", "", (160, 90), [(40, 60, 'b'), (120, 60, 'r'), (80, 4, 'g')]),
+            ];
+            for (option, value, size, points) in cases {
+                let path = dir.path().join(format!("turned{value}.mp4"));
+                let mut args = vec![option];
+                args.extend((!value.is_empty()).then_some(value));
+                args.extend(["-i", source.to_str().unwrap(), "-c", "copy"]);
+                make(&args, &path);
+                let (image, _) = own_frame(&path).ok().expect("macOS reads it");
+                assert_eq!((image.dimensions(), own_dimensions(&path).ok()), (size, Some(size)), "{option} {value}");
+                for (x, y, colour) in points {
+                    assert_eq!(dominant(&image, x, y), colour, "{option} {value} at {x},{y}");
+                }
             }
-        }
+        });
     }
 
     /// Red after two green frames, three seconds long, with the index at the front.
@@ -402,49 +415,57 @@ mod tests {
 
     #[test]
     fn the_picture_is_not_the_first_one() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("late.mp4");
-        late_red(&path);
-        let (image, _) = own_frame(&path).ok().expect("macOS reads it");
-        assert_eq!(dominant(&image, 80, 45), 'r');
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("late.mp4");
+            late_red(&path);
+            let (image, _) = own_frame(&path).ok().expect("macOS reads it");
+            assert_eq!(dominant(&image, 80, 45), 'r');
+        });
     }
 
     #[test]
     fn a_clip_cut_before_the_tenth_gives_its_first_picture() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("cut.mp4");
-        late_red(&path);
-        let bytes = std::fs::read(&path).unwrap();
-        // The tenth is frame 9 of 90: keep the header and about four frames.
-        std::fs::write(&path, &bytes[..bytes.len() / 20]).unwrap();
-        let (image, _) = own_frame(&path).ok().expect("the first picture");
-        assert_eq!(dominant(&image, 80, 45), 'g');
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("cut.mp4");
+            late_red(&path);
+            let bytes = std::fs::read(&path).unwrap();
+            // The tenth is frame 9 of 90: keep the header and about four frames.
+            std::fs::write(&path, &bytes[..bytes.len() / 20]).unwrap();
+            let (image, _) = own_frame(&path).ok().expect("the first picture");
+            assert_eq!(dominant(&image, 80, 45), 'g');
+        });
     }
 
     #[test]
     fn ffmpeg_takes_the_tenth_and_falls_back_to_the_first_picture() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("late.mkv");
-        late_red(&path);
-        assert_eq!(dominant(&video_frame(&path).unwrap().0, 80, 45), 'r');
-        let tools = ffmpeg::find().expect("FFmpeg is needed");
-        let past_the_end = ffmpeg::frame(&tools, &path, Duration::from_secs(60)).unwrap();
-        assert_eq!(dominant(&past_the_end, 80, 45), 'g');
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("late.mkv");
+            late_red(&path);
+            assert_eq!(dominant(&video_frame(&path).unwrap().0, 80, 45), 'r');
+            let tools = ffmpeg::find().expect("FFmpeg is needed");
+            let past_the_end = ffmpeg::frame(&tools, &path, Duration::from_secs(60)).unwrap();
+            assert_eq!(dominant(&past_the_end, 80, 45), 'g');
+        });
     }
 
     #[test]
     fn a_video_with_a_track_of_no_size_gets_it_from_ffmpeg() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("sizeless.mp4");
-        let mut bytes = std::fs::read(fixture("h264_aac.mp4")).unwrap();
-        let tracks: Vec<usize> = (4..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"tkhd").collect();
-        for name in tracks {
-            // Width and height close the box.
-            let size = u32::from_be_bytes(bytes[name - 4..name].try_into().unwrap()) as usize;
-            bytes[name - 4 + size - 8..name - 4 + size].fill(0);
-        }
-        std::fs::write(&path, bytes).unwrap();
-        assert!(matches!(own_dimensions(&path), Err(Refused::Failed(DecodeError::Media(_)))));
-        assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
+        watched(|_| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sizeless.mp4");
+            let mut bytes = std::fs::read(fixture("h264_aac.mp4")).unwrap();
+            let tracks: Vec<usize> = (4..bytes.len() - 4).filter(|&i| &bytes[i..i + 4] == b"tkhd").collect();
+            for name in tracks {
+                // Width and height close the box.
+                let size = u32::from_be_bytes(bytes[name - 4..name].try_into().unwrap()) as usize;
+                bytes[name - 4 + size - 8..name - 4 + size].fill(0);
+            }
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(own_dimensions(&path), Err(Refused::Failed(DecodeError::Media(_)))));
+            assert_eq!(video_dimensions(&path).unwrap(), (160, 90));
+        });
     }
 }

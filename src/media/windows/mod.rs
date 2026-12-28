@@ -19,6 +19,13 @@ use windows::core::{HSTRING, PCWSTR};
 
 pub(super) use engine::{Event, run};
 
+#[cfg(test)]
+pub(super) mod watch {
+    pub fn stuck(what: &str) -> ! {
+        panic!("{what}")
+    }
+}
+
 /// Media Foundation runs in this process: nothing outlives it.
 pub(super) fn stop_all() {}
 
