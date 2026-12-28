@@ -100,12 +100,15 @@ fn pill_width(text_width: f32) -> f32 {
     (text_width + 10.0).max(18.0)
 }
 
+/// A row that scrolls sideways, with no bar: it is too low to hold one.
+pub(super) fn sideways_scroll() -> ScrollArea {
+    ScrollArea::horizontal().scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden).auto_shrink([false, true])
+}
+
 pub fn show(ui: &mut Ui, tabs: &[Tab], active: usize, drag: DragView) -> TabBarEvents {
     let mut events = TabBarEvents::default();
     let p = theme::palette(ui.ctx());
-    ScrollArea::horizontal()
-        .scroll_bar_visibility(ScrollBarVisibility::AlwaysHidden)
-        .auto_shrink([false, true])
+    sideways_scroll()
         .show(ui, |ui| {
             let row = ui.available_rect_before_wrap();
             let band_top = row.top() + HEIGHT - TAB_HEIGHT;

@@ -4,9 +4,10 @@ use std::time::SystemTime;
 use eframe::egui::{
     Align, Align2, Color32, ComboBox, CornerRadius, FontFamily, FontId, Frame, Id, Key, Label, Layout, Margin, Popup,
     PopupCloseBehavior, Rect, Response, RichText, ScrollArea, Sense, Shadow, Stroke, StrokeKind, TextEdit, TextFormat, Tooltip, Ui,
-    UiBuilder, epaint::Shape, pos2, text::LayoutJob, vec2,
+    UiBuilder, epaint::Shape, pos2, style::{ScrollAnimation, ScrollFadeStyle}, text::LayoutJob, vec2,
 };
 
+use super::tabbar::sideways_scroll;
 use super::theme::{self, Palette, icons};
 use crate::shortcuts;
 use crate::config::{Config, FolderSettings, MAX_SIZE, MIN_SIZE};
@@ -16,6 +17,7 @@ use crate::library::{Filter, QuickCounts, SortOrder};
 pub const HEIGHT: f32 = 44.0;
 pub const QUICK_HEIGHT: f32 = 30.0;
 const CONTROL: f32 = 28.0;
+const CHIP_FADE: f32 = 24.0;
 
 #[derive(Default)]
 pub struct ToolbarEvents {
@@ -435,18 +437,39 @@ pub fn quick_row(ui: &mut Ui, filter: &mut Filter, counts: &QuickCounts, since: 
         if !chips.is_empty() {
             separator(ui, p, true);
         }
-        for (name, count) in chips {
-            let label = format!("{name} {count}");
-            let chip = Button { icon: "", icon_size: 14.0, label: Some(&label), selected: filter.types.contains(&name), filled: false };
-            if button(ui, chip).clicked() && !filter.types.remove(&name) {
-                filter.types.insert(name);
-            }
-        }
+        type_row(ui, &mut filter.types, chips);
     });
     if clear {
         filter.since = None;
         filter.types.clear();
     }
+}
+
+/// The type chips, scrolling sideways when the row is too narrow for them.
+fn type_row(ui: &mut Ui, types: &mut BTreeSet<String>, chips: Vec<(String, usize)>) {
+    // A mouse has no horizontal wheel.
+    ui.style_mut().always_scroll_the_only_direction = true;
+    ui.spacing_mut().scroll.fade = ScrollFadeStyle { strength: 1.0, size: CHIP_FADE };
+    let seen_id = ui.id().with("types_seen");
+    // Revealed only when the active set changed elsewhere, so that the user's scrolling is left alone.
+    let reveal = ui.data(|d| d.get_temp::<BTreeSet<String>>(seen_id)).as_ref() != Some(types);
+    sideways_scroll().auto_shrink(false).show(ui, |ui| {
+        let mut reveal = reveal;
+        for (name, count) in chips {
+            let label = format!("{name} {count}");
+            let selected = types.contains(&name);
+            let chip = Button { icon: "", icon_size: 14.0, label: Some(&label), selected, filled: false };
+            let response = button(ui, chip);
+            if response.gained_focus() || (reveal && selected) {
+                response.scroll_to_me_animation(None, ScrollAnimation::none());
+                reveal = false;
+            }
+            if response.clicked() && !types.remove(&name) {
+                types.insert(name);
+            }
+        }
+    });
+    ui.data_mut(|d| d.insert_temp(seen_id, types.clone()));
 }
 
 fn ignored_label(count: usize) -> String {
@@ -652,6 +675,129 @@ mod tests {
     use eframe::egui::ViewportId;
 
     use super::*;
+
+    /// The quick row in a narrow or wide window, as the application shows it.
+    struct Row {
+        ctx: eframe::egui::Context,
+        width: f32,
+        counts: QuickCounts,
+        filter: Filter,
+    }
+
+    impl Row {
+        fn new(width: f32, types: usize) -> Self {
+            let ctx = eframe::egui::Context::default();
+            theme::install_fonts(&ctx);
+            let types = (0..types).map(|i| (format!("T{i:02}"), 1)).collect();
+            let counts = QuickCounts { types, ..QuickCounts::default() };
+            Self { ctx, width, counts, filter: Filter::default() }
+        }
+
+        /// Where each text was drawn and seen, and how many fades were painted.
+        fn frame(&mut self, events: Vec<eframe::egui::Event>) -> (Vec<(String, Rect, bool)>, usize) {
+            let raw = eframe::egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(self.width, 200.0))),
+                events,
+                ..Default::default()
+            };
+            let out = self.ctx.run_ui(raw, |ui| {
+                eframe::egui::Panel::top("row")
+                    .frame(Frame::NONE.fill(Color32::BLACK))
+                    .exact_size(QUICK_HEIGHT)
+                    .show(ui, |ui| quick_row(ui, &mut self.filter, &self.counts, SystemTime::UNIX_EPOCH));
+            });
+            let mut texts = Vec::new();
+            let mut fades = 0;
+            for clipped in out.shapes {
+                match clipped.shape {
+                    Shape::Text(t) => {
+                        let rect = t.galley.rect.translate(t.pos.to_vec2());
+                        let seen = clipped.clip_rect.contains_rect(rect);
+                        texts.push((t.galley.text().to_owned(), rect, seen));
+                    }
+                    Shape::Mesh(_) => fades += 1,
+                    _ => {}
+                }
+            }
+            (texts, fades)
+        }
+
+        fn settle(&mut self) -> (Vec<(String, Rect, bool)>, usize) {
+            for _ in 0..60 {
+                self.frame(Vec::new());
+            }
+            self.frame(Vec::new())
+        }
+
+        fn wheel(&mut self, delta: f32) {
+            self.frame(vec![
+                eframe::egui::Event::PointerMoved(pos2(self.width / 2.0, QUICK_HEIGHT / 2.0)),
+                eframe::egui::Event::MouseWheel {
+                    unit: eframe::egui::MouseWheelUnit::Line,
+                    delta: vec2(0.0, delta),
+                    phase: eframe::egui::TouchPhase::Move,
+                    modifiers: Default::default(),
+                },
+            ]);
+        }
+
+        fn click(&mut self, pos: eframe::egui::Pos2) {
+            let button = |pressed| eframe::egui::Event::PointerButton {
+                pos,
+                button: eframe::egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            self.frame(vec![eframe::egui::Event::PointerMoved(pos)]);
+            self.frame(vec![button(true)]);
+            self.frame(vec![button(false)]);
+        }
+    }
+
+    fn text<'a>(texts: &'a [(String, Rect, bool)], wanted: &str) -> &'a (String, Rect, bool) {
+        texts.iter().find(|t| t.0 == wanted).expect(wanted)
+    }
+
+    #[test]
+    fn a_vertical_wheel_brings_the_last_type_into_view_where_a_click_selects_it() {
+        let mut row = Row::new(400.0, 15);
+        let (before, fades) = row.settle();
+        assert!(!before.iter().any(|t| t.0 == "T14 1" && t.2));
+        assert_eq!(fades, 1, "the right side only");
+        row.wheel(-100.0);
+        let (after, fades) = row.settle();
+        assert_eq!(fades, 1, "the left side only");
+        assert_eq!(text(&after, "Aujourd'hui 0").1, text(&before, "Aujourd'hui 0").1);
+        let last = text(&after, "T14 1");
+        assert!(last.2);
+        row.click(last.1.center());
+        assert_eq!(row.filter.types, BTreeSet::from(["T14".to_owned()]));
+        let (cleared, _) = row.settle();
+        assert_eq!(text(&cleared, icons::X).1.center().x, 400.0 - CONTROL / 2.0);
+    }
+
+    #[test]
+    fn a_row_that_fits_neither_scrolls_nor_fades() {
+        let mut row = Row::new(900.0, 3);
+        let (before, fades) = row.settle();
+        assert_eq!(fades, 0);
+        row.wheel(-100.0);
+        assert_eq!(row.settle(), (before, 0));
+    }
+
+    #[test]
+    fn an_active_type_is_revealed_once_and_the_user_may_scroll_away_from_it() {
+        let mut row = Row::new(400.0, 15);
+        row.filter.types.insert("T14".to_owned());
+        let (texts, _) = row.settle();
+        assert!(text(&texts, "T14 1").2);
+        let clear = text(&texts, icons::X).1;
+        row.wheel(100.0);
+        let (texts, _) = row.settle();
+        assert!(text(&texts, "T00 1").2);
+        assert!(!texts.iter().any(|t| t.0 == "T14 1" && t.2));
+        assert_eq!(text(&texts, icons::X).1, clear);
+    }
 
     #[test]
     fn the_ignored_popup_takes_the_keys_as_it_opens_and_keeps_them_after_each_addition() {
