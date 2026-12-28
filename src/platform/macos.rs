@@ -379,6 +379,9 @@ pub fn primary_button_down() -> bool {
 /// Whether hidden windows are kept alive by hand, see `ImageMozApp::keep_hidden_windows`.
 pub const KEEPS_HIDDEN_WINDOWS: bool = true;
 
+/// Off: eframe would replace the bundle's Dock icon with it.
+pub const SETS_WINDOW_ICON: bool = false;
+
 pub fn enable_dpi_awareness() {}
 
 /// Desktop units per egui point: winit already converts to points, the desktop unit here.

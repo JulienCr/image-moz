@@ -357,6 +357,10 @@ pub struct Startup {
 }
 
 fn load_icon() -> Option<Arc<IconData>> {
+    // Empty, not `None`: eframe would then set the egui logo.
+    if !platform::SETS_WINDOW_ICON {
+        return Some(Arc::new(IconData::default()));
+    }
     match eframe::icon_data::from_png_bytes(ICON_PNG) {
         Ok(icon) => Some(Arc::new(icon)),
         Err(e) => {
