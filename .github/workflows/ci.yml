@@ -58,60 +58,24 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # The media tests read MKV and WebM through it.
       - run: brew install ffmpeg
-      # Temporary: what h264_videotoolbox does on this runner. Remove this step with its commit.
-      - name: Probe the H.264 encoder (temporary)
-        timeout-minutes: 8
-        continue-on-error: true
-        run: |
-          set +e
-          cd "$RUNNER_TEMP"
-          # 30 s at most, and no wait for a command that does not die.
-          bounded() {
-            out=$1; shift
-            "$@" > "$out" 2>&1 < /dev/null &
-            pid=$!
-            for _ in $(seq 30); do kill -0 $pid 2>/dev/null || { wait $pid; return; }; sleep 1; done
-            return 124
-          }
-          show() {
-            bounded show.log "$@"
-            [ $? = 124 ] && echo "($1 did not end)"
-            sed '/^Binary Images/,$d' show.log | head -150
-          }
-          probe() {
-            name=$1; shift
-            echo "=== $name: $*"
-            bounded "$name.log" "$@"; code=$?
-            if [ $code = 124 ]; then
-              hung=$pid
-              echo "STILL RUNNING after 30 s"
-              show ps -o pid,stat,time,command -p $hung
-              show sample $hung 2 -mayDie
-              kill -9 $hung; sleep 3
-              echo "after SIGKILL:"; show ps -o pid,stat,time,command -p $hung
-            else
-              echo "exit $code"
-            fi
-            tail -40 "$name.log"
-          }
-          show sw_vers
-          show sysctl kern.hv_vmm_present
-          probe version ffmpeg -version
-          probe encoders sh -c 'ffmpeg -hide_banner -encoders | grep -i -e videotoolbox -e libx264'
-          encode() {
-            name=$1; shift
-            probe $name ffmpeg -nostdin -v debug -progress pipe:1 -y -f lavfi -i testsrc2=s=640x360:d=1:r=30 \
-              -vf 'pad=ceil(iw/2)*2:ceil(ih/2)*2' -pix_fmt yuv420p -c:v h264_videotoolbox "$@" \
-              -movflags +faststart -f mp4 $name.mp4
-          }
-          encode hardware -q:v 65
-          encode allow_sw -allow_sw 1 -q:v 65
-          encode allow_sw_rate -allow_sw 1 -b:v 2M
-          encode require_sw -require_sw 1 -b:v 2M
-          true
       # The suite takes a minute: past this, a media call never returned.
       - run: cargo test --locked
         timeout-minutes: 20
+
+  # Temporary: which way of ending or loading an encoder leaves the runner's VideoToolbox stuck. One
+  # scenario per machine; each says "SCENARIO x: OK" or "WEDGED at step n". Remove with its script.
+  probe-videotoolbox:
+    runs-on: macos-latest
+    timeout-minutes: 6
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [a-sigkill, b-sigterm, c-sigint, d-oversize, e-parallel, f-sigkill-software, g-sigkill-busy]
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install ffmpeg
+      - run: bash .github/scripts/probe-videotoolbox.sh ${{ matrix.scenario }}
 
   clippy-macos:
     runs-on: macos-latest
