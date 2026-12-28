@@ -58,8 +58,9 @@ Known limits on a Mac:
 
 - if the app crashes, a conversion may keep running;
 - some HDR videos in WebM may look dull once converted;
-- without FFmpeg, a VP9 video in an MP4 is reported as unreadable in the grid and its
-  preview shows no picture.
+- without FFmpeg, a VP9 video in an MP4 is reported as unreadable in the grid, and its
+  preview says « Vidéo illisible : Aucune image lisible dans cette vidéo » without
+  playing its sound.
 
 ## Install
 

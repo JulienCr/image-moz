@@ -494,7 +494,9 @@ facultatif et sert dans trois cas :
 - un autre fichier que macOS refuse (un OGG sous macOS 14, par exemple) ;
 - une vidéo dont macOS ne décode pas l'image (VP9 dans un MP4).
 
-Après son installation, `Cmd+R` suffit, sans redémarrer l'app.
+Après son installation, `Cmd+R` suffit, sans redémarrer l'app. Il relance
+aussi l'aperçu resté sur le message d'installation ; une fenêtre séparée ne
+tient pas compte de `Cmd+R`, il faut la fermer et la rouvrir.
 
 **Vignettes et conversion.** Pour la grille, FFmpeg extrait une image ou le son,
 sans convertir. La conversion démarre à l'ouverture de l'aperçu, qui affiche
@@ -520,6 +522,7 @@ supprimés ; celui qui vient d'être converti reste, quelle que soit sa taille.
 |---|---|
 | « Format non lu par macOS. Installez FFmpeg : `brew install ffmpeg` » | MKV, WebM ou OGG refusé, sans FFmpeg |
 | « Vidéo illisible : Fichier multimédia illisible ou incomplet » (« Son illisible » pour un son) | autre fichier refusé par macOS sans FFmpeg, ou illisible aussi pour FFmpeg |
+| « Vidéo illisible : Aucune image lisible dans cette vidéo » | vidéo que macOS ouvre sans pouvoir décoder son image (VP9 dans un MP4), sans FFmpeg |
 | « Vidéo illisible : Conversion impossible par FFmpeg » (« Son illisible » pour un son) | la conversion échoue ou n'avance plus pendant 2 minutes |
 | « Vidéo illisible : Le chargement du fichier prend trop de temps » (« Son illisible » pour un son) | macOS ou `ffprobe` ne répond pas en 20 secondes |
 
@@ -527,8 +530,9 @@ Limites connues :
 
 - Si l'app plante, une conversion peut continuer à tourner.
 - Certaines vidéos HDR en WebM peuvent paraître ternes une fois converties.
-- Sans FFmpeg, un VP9 dans un MP4 est seulement signalé illisible dans la grille.
-  Son aperçu ne montre aucune image et rien ne propose d'installer FFmpeg.
+- Sans FFmpeg, un VP9 dans un MP4 est signalé illisible dans la grille. Son
+  aperçu affiche « Vidéo illisible : Aucune image lisible dans cette vidéo »,
+  sans jouer le son, et rien ne propose d'installer FFmpeg.
 - L'app n'a jamais été essayée sur deux écrans d'échelles différentes.
 
 ## Annexe — briques envisagées (à valider à l'implémentation)

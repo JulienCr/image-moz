@@ -13,7 +13,7 @@ use super::av_player::{AvPlayer, Opening};
 use super::converted::Converted;
 use super::ffmpeg::{self, Conversion, Progress};
 use super::reader::unreadable;
-use super::settle::{self, Wait, stamp};
+use super::settle::{self, Wait};
 use super::{needs_ffmpeg, refusal};
 use crate::media::player::{
     self, AUDIO_POLL, Engine, Failure, Job, LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE, Phase, Shared, Volume,
@@ -122,15 +122,14 @@ impl Worker {
         if ffmpeg::find().is_none() {
             return self.fail_playback(refusal(&self.source).into());
         }
-        let wait = settle::memory().wait(&self.source, stamp(&self.source), Instant::now());
-        self.stage = Stage::Waiting(wait);
+        self.stage = Stage::Waiting(settle::wait(&self.source));
         self.await_quiet();
     }
 
     fn await_quiet(&mut self) {
         let Stage::Waiting(wait) = &mut self.stage else { return };
         let now = Instant::now();
-        if settle::memory().is_over(&self.source, wait, stamp(&self.source), now) {
+        if settle::is_over(&self.source, wait, now) {
             self.convert();
         } else if wait.is_worth_telling(now) {
             self.report(Phase::AwaitingSource);

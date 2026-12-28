@@ -237,6 +237,13 @@ impl PreviewState {
         self.load(ctx, autoplay);
     }
 
+    /// Reloads what failed for lack of a tool, which may have been installed since.
+    pub fn retry_unavailable(&mut self, ctx: &Context) {
+        if matches!(self.error, Some(Failure::Unavailable(_))) {
+            self.reload(ctx);
+        }
+    }
+
     /// Starts decoding `path`, or playing it when it is a video or a sound.
     fn load(&mut self, ctx: &Context, autoplay: bool) {
         self.player = None;

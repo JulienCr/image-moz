@@ -5,16 +5,32 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use dispatch2::DispatchQueue;
-use image_moz::media::Player;
+use image_moz::media::{Phase, Player};
 
 use super::cases::*;
 
 pub const ALL: &[(&str, fn())] = &[
     ("a_rotated_video_plays_upright", a_rotated_video_plays_upright),
+    ("h265_and_prores_play_with_a_picture_without_ffmpeg", h265_and_prores_play_with_a_picture_without_ffmpeg),
     ("a_finished_video_redraws_and_playing_from_its_end_ends", a_finished_video_redraws_and_playing_from_its_end_ends),
     ("two_players_on_one_file_are_independent", two_players_on_one_file_are_independent),
     ("dropping_never_waits_for_the_main_thread", dropping_never_waits_for_the_main_thread),
 ];
+
+fn h265_and_prores_play_with_a_picture_without_ffmpeg() {
+    for name in ["h265_aac.mov", "prores.mov"] {
+        let (player, _) = open(&fixture(name), false);
+        until(name, || match player.status().phase {
+            Phase::Loading => false,
+            Phase::Ready => true,
+            other => panic!("{name}: {other:?}"),
+        });
+        assert_eq!(player.status().size, Some((160, 90)), "{name}");
+        // Both are red on the left.
+        let frame = frame_where(&player, |_| true);
+        assert!(near(rgb(&frame, 10, 45), [255, 0, 0]), "{name}");
+    }
+}
 
 fn a_rotated_video_plays_upright() {
     let (player, _) = open(&fixture("rot90.mp4"), false);

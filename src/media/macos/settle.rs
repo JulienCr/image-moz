@@ -21,12 +21,15 @@ const CAPACITY: usize = 64;
 /// The size and date of a file, which change while it is written.
 pub type Stamp = Option<(u64, Option<SystemTime>)>;
 
-pub fn stamp(path: &Path) -> Stamp {
+fn stamp(path: &Path) -> Stamp {
     fs::metadata(path).ok().map(|meta| (meta.len(), meta.modified().ok()))
 }
 
 struct Source {
     path: PathBuf,
+    /// The last stamp seen, and since when the file has had it.
+    stamp: Stamp,
+    changed_at: Instant,
     /// The stamp and the quiet of the last conversion started.
     converted: Option<(Stamp, Duration)>,
     /// Since when players have been waiting to convert it.
@@ -56,9 +59,25 @@ pub struct Memory(Vec<Source>);
 
 static MEMORY: Mutex<Memory> = Mutex::new(Memory::new());
 
-/// The memory all players share.
-pub fn memory() -> MutexGuard<'static, Memory> {
+fn memory() -> MutexGuard<'static, Memory> {
     MEMORY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Reads the source before locking the memory: a share that no longer answers then holds its own
+/// player, not every other one.
+fn reading<T>(read: impl FnOnce() -> Stamp, then: impl FnOnce(&mut Memory, Stamp) -> T) -> T {
+    let stamp = read();
+    then(&mut memory(), stamp)
+}
+
+/// What converting `path` has to wait for.
+pub fn wait(path: &Path) -> Wait {
+    reading(|| stamp(path), |memory, stamp| memory.wait(path, stamp, Instant::now()))
+}
+
+/// Looks at `path` again. True once it can be converted, which counts as started.
+pub fn is_over(path: &Path, wait: &mut Wait, now: Instant) -> bool {
+    reading(|| stamp(path), |memory, stamp| memory.is_over(path, wait, stamp, now))
 }
 
 impl Memory {
@@ -66,7 +85,8 @@ impl Memory {
         Self(Vec::new())
     }
 
-    fn source(&mut self, path: &Path, now: Instant) -> &mut Source {
+    /// What is kept of `path`, now seen as `stamp`. Only a change keeps it from being forgotten.
+    fn source(&mut self, path: &Path, stamp: Stamp, now: Instant) -> &mut Source {
         self.0.retain(|s| now.duration_since(s.seen_at) < FORGET);
         let found = self.0.iter().position(|s| s.path == path);
         let at = found.unwrap_or_else(|| {
@@ -76,39 +96,40 @@ impl Memory {
                 self.0.swap_remove(oldest);
             }
             let path = path.to_path_buf();
-            self.0.push(Source { path, converted: None, waiting_since: None, seen_at: now });
+            let (changed_at, seen_at, converted, waiting_since) = (now, now, None, None);
+            self.0.push(Source { path, stamp, changed_at, converted, waiting_since, seen_at });
             self.0.len() - 1
         });
-        &mut self.0[at]
+        let source = &mut self.0[at];
+        if source.stamp != stamp {
+            (source.stamp, source.changed_at, source.seen_at) = (stamp, now, now);
+        }
+        source
     }
 
-    /// What converting `path`, now as `stamp`, has to wait for.
-    pub fn wait(&mut self, path: &Path, stamp: Stamp, now: Instant) -> Wait {
-        let source = self.source(path, now);
+    /// What converting `path`, now as `stamp`, has to wait for. The quiet already seen counts.
+    fn wait(&mut self, path: &Path, stamp: Stamp, now: Instant) -> Wait {
+        let source = self.source(path, stamp, now);
         let (quiet, trust_date) = match source.converted {
-            Some((converted, quiet)) if converted != stamp => {
-                source.seen_at = now;
-                ((quiet * 2).min(LONGEST), false)
-            }
+            Some((converted, quiet)) if converted != stamp => ((quiet * 2).min(LONGEST), false),
             Some((_, quiet)) => (quiet, true),
             None => (QUIET, true),
         };
         let began = *source.waiting_since.get_or_insert(now);
-        Wait { stamp, since: now, began, quiet, trust_date }
+        Wait { stamp, since: source.changed_at, began, quiet, trust_date }
     }
 
     /// Looks at the source again. True once it can be converted, which counts as started.
-    pub fn is_over(&mut self, path: &Path, wait: &mut Wait, stamp: Stamp, now: Instant) -> bool {
+    fn is_over(&mut self, path: &Path, wait: &mut Wait, stamp: Stamp, now: Instant) -> bool {
         if stamp != wait.stamp {
-            (wait.stamp, wait.since) = (stamp, now);
-            self.source(path, now).seen_at = now;
+            (wait.stamp, wait.since) = (stamp, self.source(path, stamp, now).changed_at);
         }
         // A date ahead of the clock, as a share may give, waits like a recent one.
         let age = stamp.and_then(|(_, at)| at?.elapsed().ok());
         let old = wait.trust_date && age.is_some_and(|age| age >= wait.quiet);
         let over = old || now.duration_since(wait.since) >= wait.quiet;
         if over {
-            let source = self.source(path, now);
+            let source = self.source(path, stamp, now);
             (source.converted, source.waiting_since, source.seen_at) = (Some((stamp, wait.quiet)), None, now);
         }
         over
@@ -191,6 +212,50 @@ mod tests {
             }
             assert!(conversions <= 4, "every {period} s: {conversions}");
         }
+    }
+
+    /// Recorded, converted once on the way, then left: coming back must not start the wait over.
+    #[test]
+    fn a_wait_counts_from_the_last_change_of_the_file() {
+        let (mut memory, start, path) = (Memory::new(), Instant::now(), Path::new("a"));
+        converted_at(&mut memory, "a", file(0, HOUR), start);
+        let written = file(1, Duration::ZERO);
+        memory.wait(path, written, start + secs(10));
+        // Opened and left again and again while nothing writes: each quiet is already partly seen.
+        for n in [12, 14] {
+            let mut wait = memory.wait(path, written, start + secs(n));
+            assert!(!memory.is_over(path, &mut wait, written, start + secs(n)), "{n}");
+        }
+        let mut wait = memory.wait(path, written, start + secs(16));
+        assert!(memory.is_over(path, &mut wait, written, start + secs(16)), "quiet since 10 s");
+    }
+
+    #[test]
+    fn opening_an_unchanged_file_again_and_again_lets_it_be_forgotten() {
+        let (mut memory, start, path) = (Memory::new(), Instant::now(), Path::new("a"));
+        converted_at(&mut memory, "a", file(0, HOUR), start);
+        let ended = file(1, HOUR);
+        memory.wait(path, ended, start);
+        memory.wait(path, ended, start + FORGET / 2);
+        // Forgotten, so the date of the next change is believed again.
+        let later = start + FORGET;
+        assert_eq!(converted_at(&mut memory, "a", file(2, HOUR), later), later);
+    }
+
+    #[test]
+    fn the_source_is_read_while_the_memory_is_free() {
+        reading(
+            || {
+                let (free, locked) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    drop(memory());
+                    let _ = free.send(());
+                });
+                locked.recv_timeout(secs(10)).expect("another player locks it during a slow read");
+                None
+            },
+            |_, _| {},
+        );
     }
 
     #[test]

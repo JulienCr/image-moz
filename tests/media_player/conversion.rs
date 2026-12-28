@@ -378,4 +378,17 @@ fn without_ffmpeg_only_what_needs_it_asks_for_it() {
 
     let (player, _) = open(&fixture("h264_aac.mp4"), false);
     ready(&player);
+
+    // A picture only FFmpeg decodes, in a file macOS opens: what the documentation says of it.
+    let vp9 = dir.path().join("vp9.mp4");
+    ffmpeg(&["-i", fixture("vp9_opus.webm").to_str().unwrap(), "-c", "copy"], &vp9);
+    let mut preview = PreviewState::open(&ctx, 0, vp9, None);
+    preview.set_volume(SILENT);
+    until("the preview to say so", || {
+        preview.poll(&ctx);
+        preview.error.is_some()
+    });
+    let said = Failure::Unreadable("Aucune image lisible dans cette vidéo".into());
+    assert_eq!(preview.error, Some(said));
+    assert!(!preview.has_player(), "nor any sound");
 }
