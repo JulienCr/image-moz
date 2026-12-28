@@ -62,21 +62,6 @@ jobs:
       - run: cargo test --locked
         timeout-minutes: 20
 
-  # Temporary: which way of ending or loading an encoder leaves the runner's VideoToolbox stuck. One
-  # scenario per machine; each says "SCENARIO x: OK" or "WEDGED at step n". Remove with its script.
-  probe-videotoolbox:
-    runs-on: macos-latest
-    timeout-minutes: 6
-    continue-on-error: true
-    strategy:
-      fail-fast: false
-      matrix:
-        scenario: [a-sigkill, b-sigterm, c-sigint, d-oversize, e-parallel, f-sigkill-software, g-sigkill-busy]
-    steps:
-      - uses: actions/checkout@v7
-      - run: brew install ffmpeg
-      - run: bash .github/scripts/probe-videotoolbox.sh ${{ matrix.scenario }}
-
   clippy-macos:
     runs-on: macos-latest
     timeout-minutes: 30
