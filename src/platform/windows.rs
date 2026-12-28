@@ -428,6 +428,8 @@ pub fn window_frame() -> (i32, i32) {
 /// Off: Windows behaves as eframe does, see `ImageMozApp::keep_hidden_windows`.
 pub const KEEPS_HIDDEN_WINDOWS: bool = false;
 
+pub const SETS_WINDOW_ICON: bool = true;
+
 /// Desktop units (physical pixels) per egui point.
 pub fn desktop_scale(pixels_per_point: f32) -> f32 {
     pixels_per_point

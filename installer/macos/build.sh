@@ -39,12 +39,20 @@ for font in Inter-OFL JetBrainsMono-OFL Phosphor-MIT; do
     } >>"$notices"
 done
 
+# Apple's grid: the rounded square covers 824 of 1024 px, inside a transparent margin.
+svg="$out/icon.svg"
+command grep -q 'viewBox="0 0 256 256"' assets/icon.svg || {
+    echo "viewBox 0 0 256 256 introuvable dans assets/icon.svg" >&2
+    exit 1
+}
+sed 's/viewBox="0 0 256 256"/viewBox="-31 -31 318 318"/' assets/icon.svg >"$svg"
+
 iconset="$out/icon.iconset"
 command rm -rf "$iconset"
 mkdir -p "$iconset"
 for size in 16 32 128 256 512; do
-    rsvg-convert -w "$size" -h "$size" assets/icon.svg -o "$iconset/icon_${size}x${size}.png"
-    rsvg-convert -w $((size * 2)) -h $((size * 2)) assets/icon.svg -o "$iconset/icon_${size}x${size}@2x.png"
+    rsvg-convert -w "$size" -h "$size" "$svg" -o "$iconset/icon_${size}x${size}.png"
+    rsvg-convert -w $((size * 2)) -h $((size * 2)) "$svg" -o "$iconset/icon_${size}x${size}@2x.png"
 done
 
 app="$out/Image Moz.app"
