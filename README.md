@@ -12,8 +12,7 @@ removed. It was built to watch the folder where Blender, a script or an agent
 drops its renders.
 
 The app is read-only: it never deletes or renames a file. Its interface is in French.
-On macOS it needs version 14 or later on Apple Silicon, and does not play videos or
-sounds yet.
+On macOS it needs version 14 or later on Apple Silicon.
 
 ## Features
 
@@ -25,7 +24,7 @@ sounds yet.
   section header.
 - Filters by name, by type and for today's files.
 - Full-window preview with zoom, or a viewer in its own window.
-- Orbit around 3D models; play videos and sounds (Windows only for now).
+- Orbit around 3D models; play videos and sounds.
 - Copy to Explorer, the Finder, Discord or Claude with `Ctrl+C` (`Cmd+C`) or drag and drop.
 - WSL folders are supported, polled every 2 seconds.
 - Scratchpads tab: Claude Code's working folders, linked to their sessions.
@@ -41,8 +40,27 @@ sounds yet.
 
 On Windows, HEIC, AVIF, H.265 and AV1 rely on system codecs. If one is missing, the
 error message names the extension to install from the Microsoft Store. On macOS,
-HEIC and AVIF need nothing to install. Video and audio files appear in the grid and
-can be copied, dragged or opened, but are not played yet.
+HEIC and AVIF need nothing to install.
+
+Video and sound are decoded by Windows on Windows and by macOS on a Mac. On a Mac,
+MKV, WebM, the other files macOS refuses (OGG on macOS 14) and pictures it cannot
+decode (VP9 in an MP4) need your own FFmpeg, which the app does not ship:
+
+```sh
+brew install ffmpeg
+```
+
+It is optional: everything macOS reads plays without it. With it, those files get a
+thumbnail, and opening one converts it into a cache of 2 GB at most. The original is
+left untouched.
+
+Known limits on a Mac:
+
+- if the app crashes, a conversion may keep running;
+- some HDR videos in WebM may look dull once converted;
+- without FFmpeg, a VP9 video in an MP4 is reported as unreadable in the grid, and its
+  preview says « Vidéo illisible : Aucune image lisible dans cette vidéo » without
+  playing its sound.
 
 ## Install
 
@@ -123,6 +141,8 @@ cargo test                   # unit tests
 pwsh tests\e2e\run.ps1       # end-to-end tests (Windows), takes over the mouse
 ./installer/build.ps1        # Windows installer, needs Inno Setup 6 and cargo-about
 ```
+
+On macOS, the media tests also need FFmpeg (`brew install ffmpeg`).
 
 CI skips a few media tests that its machines cannot run: run `cargo test` locally
 before changing media playback or AVIF decoding.

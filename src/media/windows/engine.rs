@@ -4,11 +4,10 @@
 //! state and queues commands, so it never blocks.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
+use crossbeam_channel::Sender;
 use eframe::egui::{Color32, ColorImage};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -28,13 +27,10 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::core::{BSTR, implement};
 
 use super::{MfSession, open_byte_stream, reader};
-use crate::media::player::{Job, Msg, Phase, Shared, Volume, fail};
+use crate::media::player::{
+    self, AUDIO_POLL, Engine, Job, LOAD_TIMEOUT, LOAD_TIMEOUT_MESSAGE, Msg, Phase, Shared, Volume, fail,
+};
 
-const VIDEO_POLL: Duration = Duration::from_millis(4);
-const AUDIO_POLL: Duration = Duration::from_millis(40);
-const IDLE_POLL: Duration = Duration::from_millis(250);
-const RETRY_POLL: Duration = Duration::from_millis(20);
-const LOAD_TIMEOUT: Duration = Duration::from_secs(20);
 /// A seek whose completion event never came is considered done after this long.
 const SEEK_SETTLE: Duration = Duration::from_millis(250);
 
@@ -52,20 +48,7 @@ impl IMFMediaEngineNotify_Impl for Notify_Impl {
 }
 
 pub(in crate::media) fn run(job: Job) {
-    let (shared, wake) = (job.shared.clone(), job.wake.clone());
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match Worker::start(&job) {
-        Ok(worker) => worker.serve(&job.rx),
-        Err(message) => {
-            fail(&shared, &wake, message);
-            // Keep draining until the player is dropped, so that commands never pile up.
-            while !matches!(job.rx.recv(), Ok(Msg::Close) | Err(_)) {}
-        }
-    }));
-    if outcome.is_err() {
-        log::error!("media player thread panicked on {}", job.path.display());
-        fail(&shared, &wake, "La lecture a échoué de façon inattendue".into());
-    }
-    shared.exited.store(true, Ordering::Release);
+    player::run(job, Worker::start);
 }
 
 struct Worker {
@@ -161,72 +144,6 @@ impl Worker {
         Ok(worker)
     }
 
-    fn serve(mut self, rx: &Receiver<Msg>) {
-        loop {
-            let first = match rx.recv_timeout(self.poll_interval()) {
-                Ok(msg) => Some(msg),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
-            };
-            if let Some(first) = first {
-                let mut batch = vec![first];
-                batch.extend(rx.try_iter());
-                if !self.handle(batch) {
-                    break;
-                }
-            }
-            self.tick();
-        }
-    }
-
-    fn poll_interval(&self) -> Duration {
-        if self.failed {
-            IDLE_POLL
-        } else if !self.ready || self.rescale || self.shared.state().pending_seek.is_some() {
-            RETRY_POLL
-        } else if self.want_play && self.has_video {
-            VIDEO_POLL
-        } else if self.want_play {
-            AUDIO_POLL
-        } else {
-            IDLE_POLL
-        }
-    }
-
-    /// Applies a batch of commands in order; a burst of seeks collapses to the newest.
-    fn handle(&mut self, batch: Vec<Msg>) -> bool {
-        if batch.iter().any(|m| matches!(m, Msg::Close)) {
-            return false;
-        }
-        let (mut seek, mut target) = (None, None);
-        for msg in batch {
-            match msg {
-                Msg::Seek(to) => seek = Some(to),
-                Msg::Target(size) => target = Some(size),
-                Msg::Volume(volume) => self.apply_volume(volume),
-                other => {
-                    if let Some(to) = seek.take() {
-                        self.seek(to);
-                    }
-                    match other {
-                        Msg::Play => self.play(),
-                        Msg::Pause => self.pause(),
-                        Msg::Event((event, p1, p2)) => self.on_event(event, p1, p2),
-                        _ => {}
-                    }
-                }
-            }
-        }
-        if let Some(to) = seek {
-            self.seek(to);
-        }
-        if let Some(size) = target {
-            self.target = Some(size);
-            self.update_output();
-        }
-        true
-    }
-
     fn apply_volume(&self, volume: Volume) {
         unsafe {
             let _ = self.engine.SetVolume(f64::from(volume.level.clamp(0.0, 1.0)));
@@ -234,38 +151,7 @@ impl Worker {
         }
     }
 
-    fn play(&mut self) {
-        self.want_play = true;
-        if !self.ready || self.failed {
-            return;
-        }
-        unsafe {
-            let _ = self.engine.Play();
-        }
-    }
-
-    fn pause(&mut self) {
-        self.want_play = false;
-        if self.ready && !self.failed {
-            unsafe {
-                let _ = self.engine.Pause();
-            }
-        }
-    }
-
-    fn seek(&mut self, to: Duration) {
-        if !self.ready || self.failed {
-            self.deferred_seek = Some(to);
-            return;
-        }
-        let duration = duration_of(unsafe { self.engine.GetDuration() });
-        let to = if duration.is_zero() { to } else { to.min(duration) };
-        let _ = unsafe { self.engine.SetCurrentTime(secs(to)) };
-        self.applied_seq = self.shared.state().seek_seq;
-        self.applied_at = Instant::now();
-    }
-
-    fn on_event(&mut self, event: u32, p1: usize, p2: u32) {
+    fn handle_event(&mut self, event: u32, p1: usize, p2: u32) {
         if self.failed {
             return;
         }
@@ -279,7 +165,7 @@ impl Worker {
         } else if is(MF_MEDIA_ENGINE_EVENT_SEEKED) {
             self.finish_seek();
         } else if is(MF_MEDIA_ENGINE_EVENT_ENDED) {
-            self.on_ended();
+            player::reach_end(self, &self.shared.clone(), &self.wake.clone());
         }
     }
 
@@ -340,35 +226,11 @@ impl Worker {
         (self.wake)();
     }
 
-    fn on_ended(&mut self) {
-        // A seek requested just before the end wins: playback goes on from there.
-        if self.shared.state().pending_seek.is_some() {
-            if self.want_play {
-                self.play();
-            }
-            return;
-        }
-        // Otherwise the engine would resume by itself on the next seek.
-        self.pause();
-        {
-            let mut state = self.shared.state();
-            state.status.playing = false;
-            state.status.ended = true;
-            state.status.position = state.status.duration;
-        }
-        (self.wake)();
-    }
-
-    /// Output size: the native size, shrunk to fit the target while keeping the aspect ratio.
     fn update_output(&mut self) {
-        let (nw, nh) = self.native;
-        if nw == 0 || nh == 0 {
+        if self.native.0 == 0 || self.native.1 == 0 {
             return;
         }
-        let scale = self
-            .target
-            .map_or(1.0, |(tw, th)| (f64::from(tw) / f64::from(nw)).min(f64::from(th) / f64::from(nh)).min(1.0));
-        let out = (((f64::from(nw) * scale).round() as u32).max(1), ((f64::from(nh) * scale).round() as u32).max(1));
+        let out = player::output_size(self.native, self.target);
         if out != self.out || self.bitmap.is_none() {
             self.out = out;
             self.bitmap = unsafe {
@@ -376,37 +238,6 @@ impl Worker {
             }
             .ok();
             self.rescale = true;
-        }
-    }
-
-    fn tick(&mut self) {
-        if self.failed {
-            return;
-        }
-        if !self.ready {
-            if self.started.elapsed() > LOAD_TIMEOUT {
-                self.failed = true;
-                unsafe {
-                    let _ = self.engine.Shutdown();
-                }
-                fail(&self.shared, &self.wake, "Le chargement du fichier prend trop de temps".into());
-            }
-            return;
-        }
-        self.settle_seek();
-        let position = duration_of(unsafe { self.engine.GetCurrentTime() });
-        {
-            let mut state = self.shared.state();
-            if state.pending_seek.is_none() && !state.status.ended {
-                let duration = state.status.duration;
-                state.status.position = if duration.is_zero() { position } else { position.min(duration) };
-            }
-        }
-        if self.has_video {
-            self.pump_frame();
-        } else if self.want_play && self.last_wake.elapsed() >= AUDIO_POLL {
-            self.last_wake = Instant::now();
-            (self.wake)();
         }
     }
 
@@ -452,11 +283,90 @@ impl Worker {
             .iter()
             .map(|p| Color32::from_rgb(p[2], p[1], p[0]))
             .collect();
-        *self.shared.frame.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(ColorImage::new([w as usize, h as usize], pixels));
+        self.shared.put_frame(ColorImage::new([w as usize, h as usize], pixels));
         self.last_wake = Instant::now();
         (self.wake)();
         true
+    }
+}
+
+impl Engine for Worker {
+    fn poll_interval(&self) -> Duration {
+        let busy = !self.ready || self.rescale || self.shared.state().pending_seek.is_some();
+        player::poll_interval(self.failed, busy, self.want_play, self.has_video)
+    }
+
+    fn play(&mut self) {
+        self.want_play = true;
+        if !self.ready || self.failed {
+            return;
+        }
+        unsafe {
+            let _ = self.engine.Play();
+        }
+    }
+
+    fn pause(&mut self) {
+        self.want_play = false;
+        if self.ready && !self.failed {
+            unsafe {
+                let _ = self.engine.Pause();
+            }
+        }
+    }
+
+    fn wants_play(&self) -> bool {
+        self.want_play
+    }
+
+    fn seek(&mut self, to: Duration) {
+        if !self.ready || self.failed {
+            self.deferred_seek = Some(to);
+            return;
+        }
+        let duration = duration_of(unsafe { self.engine.GetDuration() });
+        let to = if duration.is_zero() { to } else { to.min(duration) };
+        let _ = unsafe { self.engine.SetCurrentTime(secs(to)) };
+        self.applied_seq = self.shared.state().seek_seq;
+        self.applied_at = Instant::now();
+    }
+
+    fn set_volume(&mut self, volume: Volume) {
+        self.apply_volume(volume);
+    }
+
+    fn set_target(&mut self, size: (u32, u32)) {
+        self.target = Some(size);
+        self.update_output();
+    }
+
+    fn on_event(&mut self, (event, p1, p2): Event) {
+        self.handle_event(event, p1, p2);
+    }
+
+    fn tick(&mut self) {
+        if self.failed {
+            return;
+        }
+        if !self.ready {
+            if self.started.elapsed() > LOAD_TIMEOUT {
+                self.failed = true;
+                unsafe {
+                    let _ = self.engine.Shutdown();
+                }
+                fail(&self.shared, &self.wake, LOAD_TIMEOUT_MESSAGE.into());
+            }
+            return;
+        }
+        self.settle_seek();
+        let position = duration_of(unsafe { self.engine.GetCurrentTime() });
+        self.shared.follow_position(position);
+        if self.has_video {
+            self.pump_frame();
+        } else if self.want_play && self.last_wake.elapsed() >= AUDIO_POLL {
+            self.last_wake = Instant::now();
+            (self.wake)();
+        }
     }
 }
 
@@ -473,254 +383,4 @@ impl Drop for Worker {
 fn describe_io(path: &Path, e: &windows::core::Error) -> String {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     format!("Impossible d'ouvrir « {name} » (erreur {:#010X})", e.code().0 as u32)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::media::{Player, fixture};
-    use std::sync::atomic::AtomicUsize;
-
-    /// Nothing may ever come out of the speakers while the suite runs.
-    const SILENT: Volume = Volume { level: 0.0, muted: true };
-    const WAIT: Duration = Duration::from_secs(15);
-
-    fn open(path: &Path, autoplay: bool) -> (Player, Arc<AtomicUsize>) {
-        let wakes = Arc::new(AtomicUsize::new(0));
-        let counter = wakes.clone();
-        let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-        });
-        (Player::open(path, SILENT, autoplay, wake), wakes)
-    }
-
-    fn until(what: &str, mut done: impl FnMut() -> bool) {
-        let start = Instant::now();
-        while !done() {
-            assert!(start.elapsed() < WAIT, "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn ready(player: &Player) {
-        until("the player to be ready", || {
-            match player.status().phase {
-                Phase::Failed(message) => panic!("failed: {message}"),
-                phase => phase == Phase::Ready,
-            }
-        });
-    }
-
-    /// Newest frame once one arrives that satisfies `accept`.
-    fn frame_where(player: &Player, accept: impl Fn(&ColorImage) -> bool) -> ColorImage {
-        let mut found = None;
-        until("a matching frame", || {
-            found = player.take_frame().filter(|f| accept(f));
-            found.is_some()
-        });
-        found.unwrap()
-    }
-
-    fn rgb(frame: &ColorImage, x: usize, y: usize) -> [u8; 3] {
-        let c = frame.pixels[y * frame.size[0] + x];
-        [c.r(), c.g(), c.b()]
-    }
-
-    fn near(actual: [u8; 3], expected: [u8; 3]) -> bool {
-        (0..3).all(|i| actual[i].abs_diff(expected[i]) <= 60)
-    }
-
-    fn is_red(frame: &ColorImage) -> bool {
-        near(rgb(frame, frame.size[0] / 2, frame.size[1] / 2), [255, 0, 0])
-    }
-
-    fn is_blue(frame: &ColorImage) -> bool {
-        near(rgb(frame, frame.size[0] / 2, frame.size[1] / 2), [0, 0, 255])
-    }
-
-    #[test]
-    fn plays_to_the_end_then_restarts() {
-        let (player, wakes) = open(&fixture("h264_aac.mp4"), true);
-        player.set_target_size((80, 60));
-        ready(&player);
-        let status = player.status();
-        assert_eq!(status.size, Some((160, 90)));
-        assert!((0.9..1.2).contains(&status.duration.as_secs_f32()), "{status:?}");
-
-        let frame = frame_where(&player, |_| true);
-        assert_eq!(frame.size, [80, 45], "scaled down, aspect kept");
-        assert!(near(rgb(&frame, 10, 30), [255, 0, 0]) && near(rgb(&frame, 70, 30), [0, 0, 255]));
-        assert!(frame.pixels.iter().all(|p| p.a() == 255));
-
-        until("the end", || player.status().ended);
-        let ended = player.status();
-        assert!(!ended.playing && ended.position == ended.duration, "{ended:?}");
-        assert!(wakes.load(Ordering::Relaxed) > 2);
-
-        player.play();
-        assert!(player.status().playing && !player.status().ended);
-        until("the second end", || player.status().ended);
-    }
-
-    #[test]
-    fn seeking_back_after_the_end_stays_paused_there() {
-        let (player, _) = open(&fixture("steps.mp4"), true);
-        ready(&player);
-        until("the end", || player.status().ended);
-        player.seek(Duration::from_millis(200));
-        frame_where(&player, is_red);
-        std::thread::sleep(Duration::from_millis(400));
-        let status = player.status();
-        assert!(!status.playing && !status.ended, "{status:?}");
-        assert!(status.position < Duration::from_millis(300), "resumed by itself: {status:?}");
-        player.play();
-        until("the end again", || player.status().ended);
-    }
-
-    #[test]
-    fn seeking_while_paused_shows_the_new_frame_and_keeps_the_position() {
-        let (player, _) = open(&fixture("steps.mp4"), false);
-        ready(&player);
-        let first = frame_where(&player, |_| true);
-        assert!(is_red(&first), "paused player still shows its first frame");
-        assert!(!player.status().playing);
-
-        player.seek(Duration::from_millis(800));
-        assert_eq!(player.status().position, Duration::from_millis(800), "tracks the request at once");
-        frame_where(&player, is_blue);
-        player.seek(Duration::from_millis(100));
-        frame_where(&player, is_red);
-
-        // A burst ends on its last value, and the position never wanders back meanwhile.
-        for ms in (0..40).map(|i| 50 + i * 20) {
-            player.seek(Duration::from_millis(ms));
-        }
-        player.seek(Duration::from_millis(900));
-        let until_settled = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < until_settled {
-            let position = player.status().position;
-            assert!(position >= Duration::from_millis(850), "{position:?}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        frame_where(&player, is_blue);
-        assert!(!player.status().playing);
-        player.seek(Duration::from_secs(60));
-        assert_eq!(player.status().position, player.status().duration, "clamped");
-    }
-
-    #[test]
-    fn target_size_rescales_even_while_paused() {
-        let (player, _) = open(&fixture("h264_aac.mp4"), false);
-        ready(&player);
-        assert_eq!(frame_where(&player, |_| true).size, [160, 90], "native until a target is set");
-        player.set_target_size((40, 40));
-        assert_eq!(frame_where(&player, |f| f.size[0] == 40).size[0], 40);
-        player.set_target_size((4000, 4000));
-        assert_eq!(frame_where(&player, |f| f.size[0] != 40).size, [160, 90], "never above native");
-        assert!(!player.status().playing);
-    }
-
-    #[test]
-    fn names_with_accents_and_url_characters_play() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("été #1 100% clip.mp4");
-        std::fs::copy(fixture("h264_aac.mp4"), &path).unwrap();
-        let (player, _) = open(&path, false);
-        ready(&player);
-        assert!(frame_where(&player, |_| true).size[0] > 0);
-    }
-
-    #[test]
-    fn audio_files_play_without_frames() {
-        for name in ["tone.wav", "tone.mp3", "tone.ogg"] {
-            let (player, _) = open(&fixture(name), true);
-            ready(&player);
-            let status = player.status();
-            assert_eq!(status.size, None, "{name}");
-            assert!(status.duration > Duration::from_millis(800), "{name}: {status:?}");
-            until("the end of the audio", || player.status().ended);
-            assert!(player.take_frame().is_none(), "{name}");
-        }
-    }
-
-    #[test]
-    fn toggle_pauses_and_resumes() {
-        let (player, _) = open(&fixture("tone.wav"), true);
-        ready(&player);
-        player.toggle();
-        assert!(!player.status().playing);
-        player.set_volume(SILENT);
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(!player.status().ended);
-        player.toggle();
-        assert!(player.status().playing);
-    }
-
-    #[test]
-    fn broken_files_fail_with_a_french_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let junk = dir.path().join("junk.mp4");
-        std::fs::write(&junk, b"definitely not a movie, just text pretending").unwrap();
-        let cut = dir.path().join("cut.mp4");
-        let bytes = std::fs::read(fixture("h264_aac.mp4")).unwrap();
-        std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-        for path in [dir.path().join("missing.mp4"), junk, cut] {
-            let (player, _) = open(&path, true);
-            let mut message = None;
-            until("a failure", || match player.status().phase {
-                Phase::Failed(m) => {
-                    message = Some(m);
-                    true
-                }
-                Phase::Ready => panic!("{} should not load", path.display()),
-                Phase::Loading => false,
-            });
-            let message = message.unwrap();
-            assert!(!message.is_empty() && !player.status().playing, "{message}");
-            player.play();
-            player.seek(Duration::from_secs(1));
-            player.set_target_size((10, 10));
-            assert!(matches!(player.status().phase, Phase::Failed(_)));
-        }
-    }
-
-    #[test]
-    fn unsupported_codec_fails_or_plays() {
-        let (player, _) = open(&fixture("prores.mov"), false);
-        until("an outcome", || player.status().phase != Phase::Loading);
-        if let Phase::Failed(message) = player.status().phase {
-            assert!(message.contains("ProRes"), "{message}");
-        }
-    }
-
-    #[test]
-    fn the_file_stays_writable_while_it_plays() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("render.mp4");
-        std::fs::copy(fixture("h264_aac.mp4"), &path).unwrap();
-        let (player, _) = open(&path, false);
-        ready(&player);
-        frame_where(&player, |_| true);
-        std::fs::write(&path, b"overwritten by the next render").unwrap();
-        let moved = dir.path().join("old.mp4");
-        std::fs::rename(&path, &moved).unwrap();
-        std::fs::remove_file(&moved).unwrap();
-        assert!(player.status().phase == Phase::Ready);
-    }
-
-    #[test]
-    fn dropping_ends_the_thread_at_any_stage() {
-        let (loading, _) = open(&fixture("h264_aac.mp4"), true);
-        let (playing, _) = open(&fixture("h264_aac.mp4"), true);
-        let (failed, _) = open(Path::new("missing.mp4"), true);
-        ready(&playing);
-        until("a failure", || matches!(failed.status().phase, Phase::Failed(_)));
-        let flags: Vec<_> = [&loading, &playing, &failed].iter().map(|p| p.shared()).collect();
-        let started = Instant::now();
-        drop((loading, playing, failed));
-        assert!(started.elapsed() < Duration::from_millis(100), "drop must not block");
-        for shared in flags {
-            until("the thread to exit", || shared.exited.load(Ordering::Acquire));
-        }
-    }
 }

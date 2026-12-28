@@ -8,6 +8,7 @@ pub mod ignored;
 pub mod instance;
 pub mod layout;
 pub mod library;
+pub mod lru;
 pub mod media;
 pub mod model;
 pub mod openexr;

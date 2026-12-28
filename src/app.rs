@@ -1022,6 +1022,9 @@ impl ImageMozApp {
             }
         }
         if rescan && let Some(tab) = self.windows.state_mut(self.cur).active_tab_mut() {
+            if let Some(preview) = &mut tab.preview {
+                preview.retry_unavailable(ctx);
+            }
             if tab.scratchpads.is_some() {
                 self.scan_scratchpads(ctx, self.cur);
             } else {
@@ -1861,6 +1864,7 @@ impl eframe::App for ImageMozApp {
         if self.config_dirty {
             self.save_config();
         }
+        crate::media::stop_all();
     }
 }
 
@@ -2249,6 +2253,40 @@ mod tests {
         app.begin_frame(&ctx);
         app.end_frame(&ctx);
         assert_eq!(app.windows.ids(), [ROOT, kept]);
+    }
+
+    #[test]
+    fn rescanning_retries_a_preview_that_lacked_a_tool_and_no_other() {
+        use crate::media::Failure;
+
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("shown");
+        std::fs::create_dir(&folder).unwrap();
+        // An image: a media preview would start a player.
+        let file = folder.join("a.png");
+        image::RgbaImage::new(2, 2).save(&file).unwrap();
+        let ctx = Context::default();
+        theme::install_fonts(&ctx);
+        let _ = ctx.run_ui(Default::default(), |_| {});
+        let mut app = app_in(&ctx, dir.path());
+        app.windows.state_mut(ROOT).open_folder(&ctx, &app.config, folder);
+        // Listed and drawn, or the tab closes the preview of a file it does not show.
+        while app.windows.state(ROOT).tabs[0].gallery.order().is_empty() {
+            app.pump(&ctx);
+            let _ = ctx.run_ui(Default::default(), |ui| app.show_window(ui, ROOT));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.windows.state_mut(ROOT).tabs[0].preview = Some(PreviewState::open(&ctx, 0, file, None));
+        let cases = [(Failure::Unreadable("x".into()), false), (Failure::Unavailable("x".into()), true)];
+        for (failure, retried) in cases {
+            let preview = app.windows.state_mut(ROOT).tabs[0].preview.as_mut().unwrap();
+            preview.error = Some(failure);
+            let loads = preview.loads();
+            let events = vec![key_event(Key::F5, Modifiers::NONE)];
+            let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.show_window(ui, ROOT));
+            let preview = app.windows.state(ROOT).tabs[0].preview.as_ref().unwrap();
+            assert_eq!((preview.loads() > loads, preview.error.is_none()), (retried, retried), "{retried}");
+        }
     }
 
     #[test]

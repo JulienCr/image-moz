@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use super::{Thumb, ThumbKey};
+use crate::lru;
 
 /// Current format: dimensions, triangles, then the duration in milliseconds.
 const MAGIC: &[u8; 4] = b"IMZ3";
@@ -85,30 +86,7 @@ impl DiskCache {
     /// Deletes the least recently used entries until the total is at most
     /// `ceiling`; returns the number of bytes removed.
     pub fn purge_to(&self, ceiling: u64) -> io::Result<u64> {
-        let mut entries = Vec::new();
-        for entry in fs::read_dir(&self.dir)?.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "imz") {
-                continue;
-            }
-            if let Ok(meta) = entry.metadata() {
-                let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-                entries.push((mtime, meta.len(), path));
-            }
-        }
-        let mut total: u64 = entries.iter().map(|e| e.1).sum();
-        entries.sort_by_key(|e| e.0);
-        let mut removed = 0;
-        for (_, len, path) in entries {
-            if total <= ceiling {
-                break;
-            }
-            if fs::remove_file(&path).is_ok() {
-                total -= len;
-                removed += len;
-            }
-        }
-        Ok(removed)
+        lru::purge(&self.dir, "imz", ceiling)
     }
 }
 
@@ -255,6 +233,18 @@ mod tests {
     }
 
     #[test]
+    fn purge_to_takes_the_entries_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
+        cache.put(ThumbKey(1), &thumb(8, 8)).unwrap();
+        let other = dir.path().join("notes.txt");
+        fs::write(&other, b"kept").unwrap();
+        let entry = fs::metadata(cache.path_for(ThumbKey(1))).unwrap().len();
+        assert_eq!(cache.purge_to(0).unwrap(), entry);
+        assert!(!cache.path_for(ThumbKey(1)).exists() && other.exists());
+    }
+
+    #[test]
     fn remove_drops_only_the_given_key() {
         let dir = tempfile::tempdir().unwrap();
         let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
@@ -264,28 +254,5 @@ mod tests {
         cache.remove(ThumbKey(99));
         assert!(cache.get(ThumbKey(1)).is_none());
         assert!(cache.get(ThumbKey(2)).is_some());
-    }
-
-    #[test]
-    fn purge_removes_oldest_first() {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = DiskCache::open(dir.path().to_path_buf()).unwrap();
-        let keys = [ThumbKey(1), ThumbKey(2), ThumbKey(3)];
-        let base = SystemTime::now() - Duration::from_secs(1000);
-        for (i, k) in keys.iter().enumerate() {
-            cache.put(*k, &thumb(16, 16)).unwrap();
-            let f = fs::OpenOptions::new()
-                .write(true)
-                .open(cache.path_for(*k))
-                .unwrap();
-            f.set_modified(base + Duration::from_secs(i as u64 * 10))
-                .unwrap();
-        }
-        let one = fs::metadata(cache.path_for(keys[0])).unwrap().len();
-        let removed = cache.purge_to(one * 2).unwrap();
-        assert_eq!(removed, one);
-        assert!(!cache.path_for(keys[0]).exists());
-        assert!(cache.path_for(keys[1]).exists());
-        assert!(cache.path_for(keys[2]).exists());
     }
 }

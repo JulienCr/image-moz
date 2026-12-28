@@ -4,6 +4,8 @@
 mod macos;
 #[cfg(target_os = "macos")]
 pub use self::macos::{decode, dimensions};
+#[cfg(target_os = "macos")]
+pub(crate) use self::macos::to_rgba;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]

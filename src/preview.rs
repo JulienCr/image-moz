@@ -9,7 +9,7 @@ use image::RgbaImage;
 use image::imageops::FilterType;
 
 use crate::formats::{self, MediaKind};
-use crate::media::{Phase, Player, Status, Volume};
+use crate::media::{Failure, Phase, Player, Status, Volume};
 use crate::model::{self, Scene, view::ModelView};
 
 const MIN_SCALE: f32 = 0.02;
@@ -129,17 +129,17 @@ enum Loaded {
     Model(Arc<Scene>),
 }
 
-fn load_payload(path: &Path) -> Result<Payload, String> {
+fn load_payload(path: &Path) -> Result<Payload, Failure> {
     match formats::kind(path) {
         Some(MediaKind::Model) => match model::load(path) {
             Ok(scene) => Ok(Payload::Model(Arc::new(scene))),
-            Err(e) => model::embedded_preview(path).map(Payload::Image).ok_or_else(|| e.to_string()),
+            Err(e) => model::embedded_preview(path).map(Payload::Image).ok_or_else(|| e.to_string().into()),
         },
-        _ => formats::decode(path).map(|d| Payload::Image(d.image)).map_err(|e| e.to_string()),
+        _ => formats::decode(path).map(|d| Payload::Image(d.image)).map_err(Failure::from),
     }
 }
 
-type Message = (u64, PathBuf, Result<Loaded, String>);
+type Message = (u64, PathBuf, Result<Loaded, Failure>);
 
 /// Full-frame preview of one image of the gallery order.
 pub struct PreviewState {
@@ -153,7 +153,7 @@ pub struct PreviewState {
     pub transform: Option<ViewTransform>,
     /// Refit to the viewport every frame until the user zooms or pans.
     pub fitted: bool,
-    pub error: Option<String>,
+    pub error: Option<Failure>,
     /// The file vanished under a detached viewer.
     pub deleted: bool,
     /// `Context` time of the last pointer movement; drives the help pill.
@@ -237,6 +237,13 @@ impl PreviewState {
         self.load(ctx, autoplay);
     }
 
+    /// Reloads what failed for lack of a tool, which may have been installed since.
+    pub fn retry_unavailable(&mut self, ctx: &Context) {
+        if matches!(self.error, Some(Failure::Unavailable(_))) {
+            self.reload(ctx);
+        }
+    }
+
     /// Starts decoding `path`, or playing it when it is a video or a sound.
     fn load(&mut self, ctx: &Context, autoplay: bool) {
         self.player = None;
@@ -296,7 +303,7 @@ impl PreviewState {
                 }
                 Ok(Loaded::Model(scene)) => match ModelView::new(scene, &self.path) {
                     Some(view) => self.model = Some(view),
-                    None => self.error = Some(model::ModelError::Empty.to_string()),
+                    None => self.error = Some(model::ModelError::Empty.to_string().into()),
                 },
                 Err(e) => {
                     self.error = Some(e);
@@ -322,14 +329,14 @@ impl PreviewState {
         };
         let (status, frame) = (player.status(), player.take_frame());
         match &status.phase {
-            Phase::Failed(message) => {
-                self.error = Some(message.clone());
+            Phase::Failed(failure) => {
+                self.error = Some(failure.clone());
                 self.player = None;
                 self.status = None;
                 return;
             }
             Phase::Ready => self.on_ready(ctx, status.size),
-            Phase::Loading => {}
+            Phase::Loading | Phase::AwaitingSource | Phase::Converting(_) => {}
         }
         if let Some(frame) = frame {
             self.show_frame(ctx, frame);
@@ -383,6 +390,21 @@ impl PreviewState {
 
     pub fn status(&self) -> Option<&Status> {
         self.status.as_ref()
+    }
+
+    /// The media is being made playable, which can take long.
+    pub fn is_preparing(&self) -> bool {
+        let phase = self.status.as_ref().map(|s| &s.phase);
+        matches!(phase, Some(Phase::AwaitingSource | Phase::Converting(_)))
+    }
+
+    /// What is written while there is nothing to show yet.
+    pub fn loading_text(&self) -> String {
+        match self.status.as_ref().map(|s| &s.phase) {
+            Some(Phase::AwaitingSource) => "En attente de la fin de l'écriture…".into(),
+            Some(Phase::Converting(percent)) => format!("Conversion… {percent} %"),
+            _ => "Chargement…".into(),
+        }
     }
 
     /// How many times the file was (re)loaded.
@@ -495,7 +517,7 @@ struct Worker {
 
 impl Worker {
     fn spawn(
-        decode: impl Fn(&Path) -> Result<Payload, String> + Send + 'static,
+        decode: impl Fn(&Path) -> Result<Payload, Failure> + Send + 'static,
         tx: Sender<Message>,
         notify: Box<dyn Fn() + Send>,
     ) -> Self {
@@ -526,7 +548,7 @@ impl Worker {
                     continue;
                 }
                 let decoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| decode(&request.path)))
-                    .unwrap_or_else(|_| Err("decoder crashed".to_string()));
+                    .unwrap_or_else(|_| Err("decoder crashed".to_string().into()));
                 if is_stale() {
                     continue;
                 }
@@ -660,30 +682,8 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Nothing may ever come out of the speakers while the suite runs.
-    const MUTED: Volume = Volume { level: 0.0, muted: true };
-
     fn media_fixture(name: &str) -> PathBuf {
         crate::media::fixture(name)
-    }
-
-    #[cfg(windows)]
-    fn silent_preview(ctx: &Context, name: &str) -> PreviewState {
-        let mut preview = PreviewState::open(ctx, 0, media_fixture(name), None);
-        preview.set_volume(MUTED);
-        preview
-    }
-
-    fn poll_until(ctx: &Context, preview: &mut PreviewState, what: &str, done: impl Fn(&PreviewState) -> bool) {
-        let start = std::time::Instant::now();
-        loop {
-            preview.poll(ctx);
-            if done(preview) {
-                return;
-            }
-            assert!(start.elapsed() < Duration::from_secs(20), "timed out waiting for {what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
     }
 
     #[test]
@@ -692,75 +692,6 @@ mod tests {
         assert_eq!(frame_target(Vec2::new(128.0, 64.0), 4096), (128, 64));
         assert_eq!(frame_target(Vec2::new(9000.0, 100.0), 2048), (2048, 128));
         assert_eq!(frame_target(Vec2::ZERO, 2048), (64, 64));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_video_plays_into_one_texture_and_stepping_away_drops_the_player() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "h264_aac.mp4");
-        assert!(preview.has_player(), "a media is about to play from the moment it is opened");
-        poll_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-        assert_eq!(preview.media_mode(), Some(MediaMode::Video));
-        assert_eq!(preview.display_size, Some(Vec2::new(160.0, 90.0)));
-        let texture = preview.image.as_ref().unwrap().id();
-        poll_until(&ctx, &mut preview, "playback", |p| p.status().is_some_and(|s| s.position > Duration::ZERO));
-        assert_eq!(preview.image.as_ref().unwrap().id(), texture, "one texture is reused for every frame");
-        assert!(preview.decoded_for(&preview.path).is_none(), "a video is not decoded as a whole");
-
-        preview.show(&ctx, 1, PathBuf::from("still.png"), None);
-        assert!(!preview.has_player() && preview.status().is_none() && preview.image.is_none());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_reloaded_media_keeps_its_paused_state() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "h264_aac.mp4");
-        poll_until(&ctx, &mut preview, "the first frame", |p| p.image.is_some());
-        preview.pause();
-        preview.reload(&ctx);
-        assert!(preview.image.is_some(), "what is on screen stays until the new content arrives");
-        poll_until(&ctx, &mut preview, "the new player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        assert_eq!(preview.is_playing(), Some(false));
-
-        preview.toggle_play();
-        preview.reload(&ctx);
-        poll_until(&ctx, &mut preview, "the new player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        assert_eq!(preview.is_playing(), Some(true));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_video_container_without_picture_behaves_as_a_sound() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "audio_only.mkv");
-        poll_until(&ctx, &mut preview, "the waveform", |p| p.media_mode() == Some(MediaMode::Audio) && p.image.is_some());
-        assert!(preview.duration().is_some());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn a_sound_shows_its_waveform_and_a_deleted_file_stops_playing() {
-        let ctx = Context::default();
-        let mut preview = silent_preview(&ctx, "tone.ogg");
-        assert_eq!(preview.media_mode(), Some(MediaMode::Audio));
-        poll_until(&ctx, &mut preview, "the waveform", |p| p.image.is_some());
-        poll_until(&ctx, &mut preview, "the player", |p| p.status().is_some_and(|s| s.phase == Phase::Ready));
-        preview.mark_deleted();
-        assert!(!preview.has_player() && preview.deleted);
-    }
-
-    #[test]
-    fn an_unreadable_media_reports_a_french_error_and_drops_its_player() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("broken.mp4");
-        std::fs::write(&path, b"this is no video").unwrap();
-        let ctx = Context::default();
-        let mut preview = PreviewState::open(&ctx, 0, path, None);
-        preview.set_volume(MUTED);
-        poll_until(&ctx, &mut preview, "the failure", |p| p.error.is_some());
-        assert!(!preview.has_player());
     }
 
     #[test]
@@ -773,6 +704,27 @@ mod tests {
         preview.toggle_play();
         assert_eq!(preview.is_playing(), Some(true));
         assert_eq!(PreviewState::open(&ctx, 0, PathBuf::from("a.png"), None).is_playing(), None);
+    }
+
+    #[test]
+    fn a_conversion_says_how_far_it_is() {
+        let ctx = Context::default();
+        let mut preview = PreviewState::open(&ctx, 0, PathBuf::from("a.mkv"), None);
+        assert_eq!(preview.loading_text(), "Chargement…");
+        let status = |phase| Status {
+            phase,
+            playing: true,
+            ended: false,
+            position: Duration::ZERO,
+            duration: Duration::ZERO,
+            size: None,
+        };
+        preview.status = Some(status(Phase::Loading));
+        assert!(preview.loading_text() == "Chargement…" && !preview.is_preparing());
+        preview.status = Some(status(Phase::AwaitingSource));
+        assert!(preview.loading_text() == "En attente de la fin de l'écriture…" && preview.is_preparing());
+        preview.status = Some(status(Phase::Converting(42)));
+        assert!(preview.loading_text() == "Conversion… 42 %" && preview.is_preparing());
     }
 
     #[test]
